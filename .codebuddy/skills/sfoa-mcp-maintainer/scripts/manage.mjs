@@ -302,16 +302,29 @@ function assertRuntimePortable(relativePath) {
   }
 }
 
+// Git launches occasionally fail to create the process at all (Windows endpoint-protection
+// agents and shell wrappers both surface "error launching git:"). A launch failure produces no
+// stdout, so `deliveryCheck` would otherwise read it as "none of these files are tracked" and
+// report every Skill file as untracked. Retrying is safe because a launch failure never carries
+// a git answer, and it is bounded so a genuinely missing or broken git still fails fast.
+const GIT_LAUNCH_FAILURE_PATTERN = /error launching git|spawn git/u;
+const GIT_LAUNCH_ATTEMPTS = 3;
+
 async function git(arguments_, cwd) {
-  try {
-    const result = await execFileAsync('git', arguments_, { cwd, windowsHide: true, maxBuffer: 64 * 1024 * 1024, encoding: 'utf8' });
-    return { ok: true, stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
-  } catch (error) {
-    return {
-      ok: false,
-      stdout: typeof error.stdout === 'string' ? error.stdout : '',
-      stderr: typeof error.stderr === 'string' ? error.stderr : '',
-    };
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      const result = await execFileAsync('git', arguments_, { cwd, windowsHide: true, maxBuffer: 64 * 1024 * 1024, encoding: 'utf8' });
+      return { ok: true, stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
+    } catch (error) {
+      const failure = {
+        ok: false,
+        stdout: typeof error.stdout === 'string' ? error.stdout : '',
+        stderr: typeof error.stderr === 'string' ? error.stderr : '',
+      };
+      const launchFailure = failure.stdout === ''
+        && (typeof error.code === 'string' || GIT_LAUNCH_FAILURE_PATTERN.test(failure.stderr));
+      if (!launchFailure || attempt >= GIT_LAUNCH_ATTEMPTS) return failure;
+    }
   }
 }
 

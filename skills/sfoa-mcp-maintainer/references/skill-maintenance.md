@@ -77,6 +77,8 @@ Update for architecture, package/module topology, runtime/identity flow, Tool or
 
 The sync mechanism copies bytes rather than using symlinks for Windows 11 portability. `skill:check` compares recursive SHA-256 maps for all three platform copies. Never hand-edit generated copies. Shared helper modules live under `scripts/shared/` (not `scripts/lib/`): the root `.gitignore` ignores any `lib` directory, so helper modules there would be silently excluded from commits while local tests still pass. The `delivery` gate exists to catch that class of defect.
 
+The `delivery` gate reads `git ls-files -z` once and treats any file missing from that set as untracked, so an empty git answer is indistinguishable from "nothing is tracked". Windows endpoint-protection agents and shell wrappers intermittently refuse to create the `git` process at all (`error launching git:`), which would fail the gate on every file of whichever Skill it hit first. `git()` therefore retries a **launch** failure up to three times and returns every other failure immediately: a launch failure carries no git answer, so the retry cannot mask a real result, while a genuine missing or broken `git` still fails fast. If the gate reports a whole Skill as untracked, re-run it once before investigating content.
+
 ## OpenClaw runtime copy
 
 `skill:sync` targets development-client copies only. Publishing to a business Agent
