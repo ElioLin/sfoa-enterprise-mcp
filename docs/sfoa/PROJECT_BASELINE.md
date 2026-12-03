@@ -172,6 +172,23 @@ This current contract supersedes the historical interaction restrictions below;
 historical test/deployment evidence is retained as historical evidence.
 
 
+2026-12-03: DSH-02 splits standard-scenario visibility from platform identity. A scenario now carries
+`scopeMode` (`ALL`, the default and what migration 021 writes on every existing row, or `RESTRICTED`)
+and, when restricted, a union of 事业体 codes and individually named platform users; there is
+deliberately no deny list, and a `RESTRICTED` scenario that grants nobody is refused at write time
+rather than stored invisible. Because "authenticated" no longer implies "has a Salesforce account",
+the platform gains `sfoa_platform_user` — the superset roster for **every** platform user — while
+`sfoa_identity_route` stays the optional CRM binding keyed by the same `platform_user_id`;
+`sfoa_business_unit` is master data whose immutable, case-sensitive `business_unit_api` is the only
+matching key and whose `label` can be renamed without moving a grant. `authenticated` is therefore
+`route.enabled OR profile.enabled`, while `canManageStandardScenario` remains
+`route.enabled AND can_manage_dsh_scenarios`, so a Salesforce-free colleague is a legitimate reader
+and never a writer. Scope is the Admin API DSH surface, the control-plane schema, and two new Console
+modules (用户与事业体, 事业体管理): no MCP account routing, Tool, Provider, DML governance or Audit
+fail-open semantic changes, and revoking visibility never becomes a plugin cleanup instruction. See
+[ADR-0037](adr/ADR-0037-standard-scenario-visibility-by-business-unit.md) and
+[the scenario client contract](DSH_STANDARD_SCENARIOS_API.md) §1.4 / §5.7 / §9.
+
 2026-10-15: ADR-0034 gives the Console more than one account without giving it a user-management
 module. `SFOA_ADMIN_ADDITIONAL_ACCOUNTS_JSON` registers plaintext accounts beside the existing
 `SFOA_ADMIN_USERNAME`/`SFOA_ADMIN_PASSWORD`, each naming the Console modules it may use; a **module**
@@ -611,3 +628,4 @@ All three criteria are satisfied. The completed P1 Gate subsequently received ma
 | DSH-SCENARIOS-BL-1.0 | 2026-11-13 | Add the DSH plugin standard-scenario control plane: `sfoa_identity_route.can_manage_dsh_scenarios` as the only grant, migration 018 with the `crm_dsh_standard_scenarios` catalogue and the `crm_dsh_scenario_files` LONGBLOB store, server-owned `version`/`revision` with patch auto-increment on every edit/attachment change, tombstone soft delete, four-carrier actor resolution (Buntu token, USER_BOUND credential, Admin session, client-token-gated platform header), the plugin REST surface `/api/dsh/**` with CORS and the Console alias `/admin/api/dsh/**` under the new `standard-scenarios` module, plus the Console page and the identity-route grant switch. No MCP Tool, Provider, Salesforce authorization, identity-routing, DML governance, or Audit fail-open semantic change. |
 | DSH-SCENARIOS-BL-1.1 | 2026-11-17 | Promote the DSH scenario business system from a payload key to a first-class field: `dshBusinessSystemSchema` (trim, 1–32, no `\ / : * ? " < > |`) as the optional create/update field with top-level → `scenarioPayload.businessSystem` → `CRM` read priority, the same value written back to both places on every write (payload stays `passthrough`), migration 019 adding indexed `crm_dsh_standard_scenarios.business_system` with a payload-derived backfill that touches neither `revision`/`version`/`updated_at`, `GET /api/dsh/scenarios?businessSystem=X` exact case-insensitive filtering, and a Console form field, catalogue tag/filter, keyword search and equal-height card layout. No MCP Tool, Provider, Salesforce authorization, identity-routing, DML governance, or Audit fail-open semantic change. |
 | SCOPED-CONSOLE-ACCOUNTS-BL-1.0 | 2026-10-15 | Add config-file restricted Console accounts under ADR-0034: a nine-id module contract over an explicit default-deny `(method, path)` endpoint table, one privilege tier plus a bootstrap-Admin `fullAccess` short-circuit, enumerated read-only cross-module closures, `modules` on `AdminSessionDto`, Console navigation/landing/in-place 403 derived from it, fail-closed startup validation, per-account login limiting with a source backstop, and `actor_admin` attribution with migration 015 and an `actorAdmin` audit filter. Console account-access layer only: no MCP Tool, Tool contract, provider, request lifecycle, governance, or Salesforce behavior change. |
+| DSH-SCENARIO-SCOPE-BL-1.0 | 2026-12-03 | Add a business-unit visibility scope to DSH standard scenarios and a Salesforce-free roster under ADR-0037: `sfoa_business_unit` master data whose immutable `business_unit_api` (case-sensitive, `as_cs`) is the only matching key while `label` is presentation, `sfoa_platform_user` as the superset roster for every platform user with `sfoa_identity_route` demoted to an optional CRM binding, migration 020 with a `ROUTE_BACKFILL` profile per existing route, migration 021 adding `scope_mode` plus the two grant tables with every existing scenario set to `ALL`, `auth.authenticated = route.enabled OR profile.enabled` split from the unchanged `canManageStandardScenario = route.enabled AND can_manage_dsh_scenarios`, per-request union resolution over business units or an explicit person allow-list with no deny list, `RESTRICTED`-with-no-grants refused as `400 MCP_CONTROL_PLANE_CONFIGURATION_INVALID`, allow-list stripped for non-managers, revocation deliberately absent from `deletedScenarioIds`, and the `platform-users` / `business-units` Console modules plus the scenario scope editor and roster-backed route picker. Admin API DSH surface and control-plane schema only: no MCP account routing, Tool, Provider, identity-route matching, DML governance, or Audit fail-open semantic change. |

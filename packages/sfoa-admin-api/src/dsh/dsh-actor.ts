@@ -3,10 +3,12 @@ import type { IncomingMessage } from 'node:http';
 import {
   hashUserBoundToken,
   USER_BOUND_TOKEN_PREFIX,
+  type BusinessUnitRepository,
   type DshScenarioActor,
   type DshScenarioAuthDto,
   type IdentityCredentialRepository,
   type IdentityRouteRepository,
+  type PlatformUserRepository,
 } from '@sfoa/control-plane';
 import type { BuntuTokenValidator } from '@sfoa/mcp-server';
 import type { AdminSession, AdminSessionManager } from '../auth.js';
@@ -54,6 +56,14 @@ export type DshActorResolverDeps = Readonly<{
   sessions: AdminSessionManager;
   identityRoutes: Pick<IdentityRouteRepository, 'getByPlatformUserId' | 'getById'>;
   credentials: Pick<IdentityCredentialRepository, 'getByTokenHash'>;
+  /**
+   * DSH-02. The platform-user registry answers a question the identity route cannot: who is this
+   * person and which business unit decides their visibility. A non-Salesforce user has only this
+   * row, so it must be consulted even when no route exists.
+   */
+  platformUsers: Pick<PlatformUserRepository, 'getByPlatformUserId'>;
+  /** Resolves the business unit's display label; the API code alone is what decisions compare. */
+  businessUnits: Pick<BusinessUnitRepository, 'getByApi'>;
   buntuValidator?: BuntuTokenValidator;
   /** Ordered allowlist from `MCP_PLATFORM_USER_HEADER` + aliases. */
   platformIdentityHeaders: readonly string[];
@@ -106,6 +116,8 @@ export async function resolveDshScenarioActor(
       platformUserId: null,
       crmUsername: null,
       canManageStandardScenario: false,
+      businessUnitApi: null,
+      businessUnitLabel: null,
     }),
     actor: Object.freeze({ platformUserId: null, crmUsername: null, adminUsername: null }),
     source: 'NONE' as const,
@@ -117,8 +129,14 @@ export async function resolveDshScenarioActor(
 
 /**
  * Turns a resolved platform user (or an Admin session) into the permission answer every endpoint
- * uses. A disabled route authenticates nobody for write purposes: the route *is* the grant, and a
- * disabled route grants nothing even while its capability bit is still set.
+ * uses.
+ *
+ * DSH-02 widens *authentication* without widening *authority*. A caller is authenticated when it
+ * has either an enabled identity route (today's rule, unchanged) or an enabled platform-user
+ * profile (the new path for a non-Salesforce user). Everything a write endpoint checks still reads
+ * the route: `canManageDshScenarios` remains a capability of the route row, so a profile-only user
+ * can consume scenarios but never publish one. A disabled route still grants nothing even while
+ * its capability bit is set.
  */
 async function finalize(
   platformUserId: string | null,
@@ -136,6 +154,9 @@ async function finalize(
         platformUserId: null,
         crmUsername: null,
         canManageStandardScenario: allowed,
+        // An operator is not a platform user with a business unit; the Console list is unfiltered.
+        businessUnitApi: null,
+        businessUnitLabel: null,
       }),
       actor: Object.freeze({ platformUserId: null, crmUsername: null, adminUsername: account.username }),
       source,
@@ -146,20 +167,30 @@ async function finalize(
   }
 
   const route = platformUserId === null ? undefined : await deps.identityRoutes.getByPlatformUserId(platformUserId);
-  const active = route?.enabled === true;
+  const profile = platformUserId === null ? undefined : await deps.platformUsers.getByPlatformUserId(platformUserId);
+  const routeActive = route?.enabled === true;
+  const authenticated = routeActive || profile?.enabled === true;
+  // An unclassified profile (NULL business unit) resolves to null, which is the "always-visible
+  // scenarios only" state — never "belongs to every business unit".
+  const businessUnitApi = authenticated ? profile?.businessUnitApi ?? null : null;
+  const businessUnitLabel = businessUnitApi === null
+    ? null
+    : (await deps.businessUnits.getByApi(businessUnitApi))?.label ?? null;
   return Object.freeze({
     auth: Object.freeze({
-      authenticated: active,
-      platformUserId: active ? platformUserId : null,
-      crmUsername: active ? route?.salesforceUsername ?? null : null,
-      canManageStandardScenario: active && route?.canManageDshScenarios === true,
+      authenticated,
+      platformUserId: authenticated ? platformUserId : null,
+      crmUsername: routeActive ? route?.salesforceUsername ?? null : null,
+      canManageStandardScenario: routeActive && route?.canManageDshScenarios === true,
+      businessUnitApi,
+      businessUnitLabel,
     }),
     actor: Object.freeze({
-      platformUserId: active ? platformUserId : null,
-      crmUsername: active ? route?.salesforceUsername ?? null : null,
+      platformUserId: authenticated ? platformUserId : null,
+      crmUsername: routeActive ? route?.salesforceUsername ?? null : null,
       adminUsername: null,
     }),
-    source: active ? source : 'NONE',
+    source: authenticated ? source : 'NONE',
     session: null,
     account: null,
     tokenError,

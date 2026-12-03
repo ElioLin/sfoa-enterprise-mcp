@@ -4,14 +4,18 @@ import {
   fieldApiNameSchema,
   normalizeSalesforceUsername,
   objectApiNameSchema,
+  platformUserIdSchema,
+  type BusinessUnitRecord,
   type DiagnosticConfigRecord,
   type DmlPolicyRecord,
   type IdentityCredentialRecord,
   type IdentityRouteRecord,
   type ManagedDmlFieldRuleRecord,
+  type PlatformUserRecord,
   type RuntimeSettingKey,
   type RuntimeSettingRecord,
   type ToolControlRecord,
+  type TotalPage,
 } from './contracts.js';
 import type {
   AdminIdentityRouteBatchCreateResponse,
@@ -21,6 +25,8 @@ import type {
 import { ControlPlaneError } from './errors.js';
 import { IdentityCredentialCipher } from './identity-credential.js';
 import type {
+  BusinessUnitCreateInput,
+  BusinessUnitUpdateInput,
   ControlPlaneRepositories,
   DiagnosticConfigWriteInput,
   DmlPolicyCreateInput,
@@ -29,6 +35,9 @@ import type {
   IdentityRouteUpdateInput,
   ManagedDmlFieldRuleCreateInput,
   ManagedDmlFieldRuleUpdateInput,
+  PlatformUserCreateInput,
+  PlatformUserListOptions,
+  PlatformUserUpdateInput,
   ToolControlWriteInput,
 } from './repositories.js';
 import type { TransactionalControlPlaneStore } from './store.js';
@@ -49,6 +58,14 @@ export type IdentityCredentialRegenerateInput = Readonly<{
   credentialId: string | null;
   credentialRowVersion: string | null;
   routeRowVersion: string;
+}>;
+
+/** DSH-02 bulk import outcome. Per-line failures never abort the rows that did apply. */
+export type AdminPlatformUserImportResult = Readonly<{
+  created: number;
+  updated: number;
+  skipped: number;
+  errors: readonly Readonly<{ line: number; message: string }>[];
 }>;
 
 export class ControlPlaneAdminService {
@@ -204,6 +221,212 @@ export class ControlPlaneAdminService {
         salesforceUsername: updated.salesforceUsername,
       });
       return updated;
+    });
+  }
+
+  // ── DSH-02: business units ───────────────────────────────────────────────────────────────────
+
+  /**
+   * Business units are master data, so every mutation here writes an ADMIN audit row inside the
+   * same transaction as the change — the same guarantee the identity routes already carry.
+   */
+  public async listBusinessUnits(includeDisabled: boolean): Promise<readonly BusinessUnitRecord[]> {
+    return this.store.repositories.businessUnits.list(includeDisabled);
+  }
+
+  public async createBusinessUnit(input: BusinessUnitCreateInput, actorAdmin: string): Promise<BusinessUnitRecord> {
+    return this.store.transaction(async (repositories) => {
+      const created = await repositories.businessUnits.create(input);
+      await appendAdminAudit(repositories, actorAdmin, 'CREATE_BUSINESS_UNIT', created.id, {
+        businessUnitApi: created.businessUnitApi,
+        label: created.label,
+        enabled: created.enabled,
+      });
+      return created;
+    });
+  }
+
+  public async updateBusinessUnit(
+    businessUnitApi: string,
+    input: BusinessUnitUpdateInput,
+    actorAdmin: string,
+  ): Promise<BusinessUnitRecord> {
+    return this.store.transaction(async (repositories) => {
+      const current = await repositories.businessUnits.getByApi(businessUnitApi);
+      if (!current) throw new ControlPlaneError('MCP_CONTROL_PLANE_NOT_FOUND', 'Business unit was not found.');
+      const updated = await repositories.businessUnits.update(businessUnitApi, input);
+      await appendAdminAudit(repositories, actorAdmin, 'UPDATE_BUSINESS_UNIT', updated.id, {
+        businessUnitApi: updated.businessUnitApi,
+        label: updated.label,
+        enabled: updated.enabled,
+        labelChanged: current.label !== updated.label,
+        enabledChanged: current.enabled !== updated.enabled,
+        rowVersion: updated.rowVersion,
+      });
+      return updated;
+    });
+  }
+
+  /**
+   * A physical delete, refused while anything still points at the unit.
+   *
+   * Disabling is deliberately *not* an equivalent operation: a disabled unit stops appearing in
+   * pickers but keeps resolving for the scenarios already granted to it. Reporting the reference
+   * counts is what lets an operator reassign them instead of discovering the constraint at the SQL
+   * layer.
+   */
+  public async deleteBusinessUnit(businessUnitApi: string, rowVersion: string, actorAdmin: string): Promise<void> {
+    return this.store.transaction(async (repositories) => {
+      const current = await repositories.businessUnits.getByApi(businessUnitApi);
+      if (!current) throw new ControlPlaneError('MCP_CONTROL_PLANE_NOT_FOUND', 'Business unit was not found.');
+      const [scenarioCount, userCount] = await Promise.all([
+        repositories.businessUnits.countScenarioReferences(businessUnitApi),
+        repositories.businessUnits.countUserReferences(businessUnitApi),
+      ]);
+      if (scenarioCount > 0 || userCount > 0) {
+        throw new ControlPlaneError(
+          'MCP_CONTROL_PLANE_CONFLICT',
+          `This business unit is still referenced by ${scenarioCount} scenario(s) and ${userCount} platform user(s). Reassign them, or disable the unit instead of deleting it.`,
+        );
+      }
+      await repositories.businessUnits.delete(businessUnitApi, rowVersion);
+      await appendAdminAudit(repositories, actorAdmin, 'DELETE_BUSINESS_UNIT', current.id, {
+        businessUnitApi,
+        label: current.label,
+      });
+    });
+  }
+
+  // ── DSH-02: platform users ──────────────────────────────────────────────────────────────────
+
+  public async listPlatformUsers(options: PlatformUserListOptions): Promise<TotalPage<PlatformUserRecord>> {
+    return this.store.repositories.platformUsers.list(options);
+  }
+
+  public async createPlatformUser(input: PlatformUserCreateInput, actorAdmin: string): Promise<PlatformUserRecord> {
+    return this.store.transaction(async (repositories) => {
+      await assertBusinessUnitExists(repositories, input.businessUnitApi);
+      const created = await repositories.platformUsers.create(input);
+      await appendAdminAudit(repositories, actorAdmin, 'CREATE_PLATFORM_USER', created.id, {
+        platformUserId: created.platformUserId,
+        userName: created.userName,
+        businessUnitApi: created.businessUnitApi,
+        enabled: created.enabled,
+        source: created.source,
+      }, { platformUserId: created.platformUserId });
+      return created;
+    });
+  }
+
+  public async updatePlatformUser(
+    platformUserId: string,
+    input: PlatformUserUpdateInput,
+    actorAdmin: string,
+  ): Promise<PlatformUserRecord> {
+    return this.store.transaction(async (repositories) => {
+      const current = await repositories.platformUsers.getByPlatformUserId(platformUserId);
+      if (!current) throw new ControlPlaneError('MCP_CONTROL_PLANE_NOT_FOUND', 'Platform user was not found.');
+      await assertBusinessUnitExists(repositories, input.businessUnitApi);
+      const updated = await repositories.platformUsers.update(platformUserId, input);
+      await appendAdminAudit(repositories, actorAdmin, 'UPDATE_PLATFORM_USER', updated.id, {
+        platformUserId: updated.platformUserId,
+        userName: updated.userName,
+        businessUnitApi: updated.businessUnitApi,
+        enabled: updated.enabled,
+        businessUnitChanged: current.businessUnitApi !== updated.businessUnitApi,
+        enabledChanged: current.enabled !== updated.enabled,
+        rowVersion: updated.rowVersion,
+      }, { platformUserId: updated.platformUserId });
+      return updated;
+    });
+  }
+
+  /**
+   * Removes the profile, never the person's Salesforce binding.
+   *
+   * An allow-list grant that names this user is left alone on purpose: the visibility check compares
+   * the authenticated platform user id directly, so the grant keeps working, while the user falls
+   * back to "always-visible scenarios only" until a profile is created again.
+   */
+  public async deletePlatformUser(platformUserId: string, rowVersion: string, actorAdmin: string): Promise<void> {
+    return this.store.transaction(async (repositories) => {
+      const current = await repositories.platformUsers.getByPlatformUserId(platformUserId);
+      if (!current) throw new ControlPlaneError('MCP_CONTROL_PLANE_NOT_FOUND', 'Platform user was not found.');
+      await repositories.platformUsers.delete(platformUserId, rowVersion);
+      await appendAdminAudit(repositories, actorAdmin, 'DELETE_PLATFORM_USER', current.id, {
+        platformUserId,
+        userName: current.userName,
+        businessUnitApi: current.businessUnitApi,
+      }, { platformUserId });
+    });
+  }
+
+  /**
+   * `platformUserId,userName,businessUnitApi` per line, pasted from a spreadsheet.
+   *
+   * Existing users are updated (a re-import is how a business unit gets corrected in bulk), new ones
+   * are created. One bad line never blocks the rest: the result reports exactly which lines were
+   * rejected and why, which is what an operator needs to fix their sheet and retry.
+   */
+  public async importPlatformUsers(
+    csv: string,
+    actorAdmin: string,
+  ): Promise<AdminPlatformUserImportResult> {
+    const parsed = parsePlatformUserCsv(csv);
+    return this.store.transaction(async (repositories) => {
+      const known = new Map<string, PlatformUserRecord>();
+      let offset = 0;
+      for (;;) {
+        const page = await repositories.platformUsers.list({ limit: 100, offset, includeDisabled: true });
+        for (const item of page.items) known.set(item.platformUserId, item);
+        if (!page.hasMore) break;
+        offset += page.items.length;
+      }
+      const requestedUnits = [...new Set(parsed.rows
+        .map((row) => row.businessUnitApi)
+        .filter((api): api is string => api !== null))];
+      const existingUnits = new Set(await repositories.businessUnits.findExistingApis(requestedUnits));
+
+      const errors: { line: number; message: string }[] = [...parsed.errors];
+      let created = 0;
+      let updated = 0;
+      for (const row of parsed.rows) {
+        if (row.businessUnitApi !== null && !existingUnits.has(row.businessUnitApi)) {
+          errors.push({ line: row.line, message: `Unknown business unit ${row.businessUnitApi}.` });
+          continue;
+        }
+        const current = known.get(row.platformUserId);
+        if (current) {
+          const next = await repositories.platformUsers.update(row.platformUserId, {
+            userName: row.userName,
+            businessUnitApi: row.businessUnitApi,
+            enabled: current.enabled,
+            remark: current.remark,
+            rowVersion: current.rowVersion,
+          });
+          known.set(next.platformUserId, next);
+          updated += 1;
+        } else {
+          const next = await repositories.platformUsers.create({
+            platformUserId: row.platformUserId,
+            userName: row.userName,
+            businessUnitApi: row.businessUnitApi,
+            enabled: true,
+            source: 'MANUAL',
+            remark: null,
+          });
+          known.set(next.platformUserId, next);
+          created += 1;
+        }
+      }
+      if (created > 0 || updated > 0) {
+        await appendAdminAudit(repositories, actorAdmin, 'IMPORT_PLATFORM_USERS', 'bulk', {
+          created,
+          updated,
+          rejected: errors.length,
+        });
+      }
+      return Object.freeze({ created, updated, skipped: errors.length, errors: Object.freeze(errors) });
     });
   }
 
@@ -524,6 +747,77 @@ async function assertUserDistinctFromDiagnostic(
   if (diagnostic?.enabled && normalizeSalesforceUsername(diagnostic.salesforceUsername) === normalizeSalesforceUsername(username)) {
     throw new ControlPlaneError('MCP_CONTROL_PLANE_CONFLICT', 'Active USER route cannot use the enabled Diagnostic Salesforce username.');
   }
+}
+
+async function assertBusinessUnitExists(
+  repositories: ControlPlaneRepositories,
+  businessUnitApi: string | null,
+): Promise<void> {
+  if (businessUnitApi === null) return;
+  const existing = await repositories.businessUnits.findExistingApis([businessUnitApi]);
+  if (existing.length === 0) {
+    throw new ControlPlaneError(
+      'MCP_CONTROL_PLANE_CONFIGURATION_INVALID',
+      `Unknown business unit ${businessUnitApi}. Create it in 事业体管理 before assigning users to it.`,
+    );
+  }
+}
+
+type ParsedPlatformUserRow = Readonly<{
+  line: number;
+  platformUserId: string;
+  userName: string;
+  businessUnitApi: string | null;
+}>;
+
+/**
+ * Parses the pasted import block.
+ *
+ * Tolerant where it can be and explicit where it must be: blank lines, `#` comments and a header row
+ * are skipped so a pasted spreadsheet selection works as-is; anything else that cannot become a
+ * profile becomes a numbered error instead of being silently dropped. A duplicate id within the same
+ * paste is an error too — applying both lines would make the second one silently win.
+ */
+function parsePlatformUserCsv(csv: string): Readonly<{
+  rows: readonly ParsedPlatformUserRow[];
+  errors: readonly Readonly<{ line: number; message: string }>[];
+}> {
+  const rows: ParsedPlatformUserRow[] = [];
+  const errors: { line: number; message: string }[] = [];
+  const seen = new Set<string>();
+  csv.split(/\r?\n/u).forEach((raw, index) => {
+    const line = index + 1;
+    const text = raw.trim();
+    if (text.length === 0 || text.startsWith('#')) return;
+    const cells = text.split(',').map((cell) => cell.trim());
+    if (line === 1 && /^(platformuserid|platform_user_id|工号|平台用户编号)$/iu.test(cells[0] ?? '')) return;
+    const [platformUserId, userName, businessUnitApi] = cells;
+    const idCheck = platformUserIdSchema.safeParse(platformUserId ?? '');
+    if (!idCheck.success) {
+      errors.push({ line, message: 'Column 1 must be a platform user id of 1-128 characters.' });
+      return;
+    }
+    if (!userName) {
+      errors.push({ line, message: 'Column 2 (user name) is required.' });
+      return;
+    }
+    if (userName.length > 128) {
+      errors.push({ line, message: 'Column 2 (user name) must be at most 128 characters.' });
+      return;
+    }
+    if (seen.has(idCheck.data)) {
+      errors.push({ line, message: `Duplicate platform user id ${idCheck.data} in this import.` });
+      return;
+    }
+    seen.add(idCheck.data);
+    const unit = businessUnitApi && businessUnitApi.length > 0 ? businessUnitApi : null;
+    if (unit !== null && !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/u.test(unit)) {
+      errors.push({ line, message: 'Column 3 (business unit API) is not a valid code.' });
+      return;
+    }
+    rows.push(Object.freeze({ line, platformUserId: idCheck.data, userName, businessUnitApi: unit }));
+  });
+  return Object.freeze({ rows: Object.freeze(rows), errors: Object.freeze(errors) });
 }
 
 async function appendAdminAudit(

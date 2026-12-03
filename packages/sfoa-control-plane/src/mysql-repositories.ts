@@ -6,23 +6,29 @@ import {
 } from '@sfoa/identity-runtime';
 import {
   diagnosticVerificationStatusSchema,
+  DSH_SCENARIO_SCOPE_MODES,
   DSH_SCENARIO_STATUSES,
   dshScenarioDownloadPath,
   freezeSnapshot,
   managedDmlFieldStrategySchema,
   normalizeSalesforceUsername,
+  PLATFORM_USER_SOURCES,
   RUNTIME_SETTING_KEYS,
   type AttachmentStagingRecord,
+  type BusinessUnitRecord,
   type DiagnosticConfigRecord,
   type DmlPolicyRecord,
   type DshScenarioAttachmentMeta,
   type DshScenarioFileContentRecord,
   type DshScenarioFileMetaRecord,
+  type DshScenarioScopeMode,
   type DshStandardScenarioRecord,
   type IdentityCredentialRecord,
   type IdentityRouteRecord,
   type ManagedDmlFieldRuleRecord,
   type Page,
+  type PlatformUserRecord,
+  type PlatformUserSource,
   type RequestPolicySnapshot,
   type RuntimeDiscoveryPolicySnapshot,
   type RuntimeSettingKey,
@@ -39,6 +45,9 @@ import { ControlPlaneError, toControlPlaneError } from './errors.js';
 import type {
   AttachmentStagingCreateInput,
   AttachmentStagingRepository,
+  BusinessUnitCreateInput,
+  BusinessUnitRepository,
+  BusinessUnitUpdateInput,
   ControlPlaneRepositories,
   ControlPlaneRepositoriesWithAuditTrace,
   DiagnosticConfigRepository,
@@ -49,7 +58,9 @@ import type {
   DshScenarioCreateInput,
   DshScenarioFileInsert,
   DshScenarioRepository,
+  DshScenarioScopeInput,
   DshScenarioUpdatePatch,
+  DshScenarioVisibilityFilter,
   IdentityRouteCreateInput,
   IdentityCredentialCreateInput,
   IdentityCredentialRepository,
@@ -60,6 +71,10 @@ import type {
   ManagedDmlFieldRuleCreateInput,
   ManagedDmlFieldRuleRepository,
   ManagedDmlFieldRuleUpdateInput,
+  PlatformUserCreateInput,
+  PlatformUserListOptions,
+  PlatformUserRepository,
+  PlatformUserUpdateInput,
   RuntimeSettingRepository,
   ToolControlRepository,
   ToolControlWriteInput,
@@ -70,13 +85,17 @@ export { MySqlAuditRepository };
 import type { ControlPlaneDatabase } from './schema.js';
 import type {
   AttachmentStagingTable,
+  BusinessUnitTable,
   DiagnosticConfigTable,
   DmlPolicyTable,
   DmlManagedFieldRuleTable,
+  DshScenarioBusinessUnitTable,
   DshScenarioFileTable,
+  DshScenarioUserTable,
   DshStandardScenarioTable,
   IdentityRouteTable,
   IdentityCredentialTable,
+  PlatformUserTable,
   RuntimeSettingTable,
   ToolControlTable,
 } from './schema.js';
@@ -720,14 +739,129 @@ export class MySqlAttachmentStagingRepository implements AttachmentStagingReposi
 export class MySqlDshScenarioRepository implements DshScenarioRepository {
   public constructor(private readonly database: Executor) {}
 
-  public async listVisible(includeArchived: boolean, businessSystem?: string): Promise<readonly DshStandardScenarioRecord[]> {
+  public async listVisible(
+    includeArchived: boolean,
+    businessSystem?: string,
+    visibility?: DshScenarioVisibilityFilter,
+  ): Promise<readonly DshStandardScenarioRecord[]> {
     let query = this.database.selectFrom('crm_dsh_standard_scenarios').selectAll()
       .where('status', 'in', includeArchived ? ['PUBLISHED', 'ARCHIVED'] : ['PUBLISHED']);
     // The column is `utf8mb4_0900_ai_ci`, so `=` is already an exact, case-insensitive match and
     // `idx_crm_dsh_scenario_business_system` is still usable (a LOWER() wrapper would not be).
     if (businessSystem !== undefined) query = query.where('business_system', '=', businessSystem);
+    if (visibility !== undefined) query = query.where(this.visibilityClause(visibility));
     const rows = await query.orderBy('updated_at', 'desc').orderBy('scenario_id').execute();
-    return Object.freeze(rows.map(mapDshScenario));
+    return this.attachScopes(rows.map(mapDshScenario));
+  }
+
+  /**
+   * The scope predicate, written as one SQL fragment rather than three chained Kysely calls.
+   *
+   * It is a single `OR` group so the optimiser can stop at the first matching branch, and it is
+   * expressed against the outer table name because the two `EXISTS` subqueries correlate on it.
+   * A caller with no business unit simply omits that branch: an `= NULL` comparison would never
+   * match and would only cost a scan.
+   */
+  private visibilityClause(visibility: DshScenarioVisibilityFilter): ReturnType<typeof sql<boolean>> {
+    return sql<boolean>`(
+      crm_dsh_standard_scenarios.scope_mode = 'ALL'
+      ${visibility.businessUnitApi === null
+        ? sql``
+        : sql`OR EXISTS (
+            SELECT 1 FROM crm_dsh_scenario_business_units bu
+            WHERE bu.scenario_id = crm_dsh_standard_scenarios.scenario_id
+              AND bu.business_unit_api = ${visibility.businessUnitApi}
+          )`}
+      ${visibility.platformUserId === null
+        ? sql``
+        : sql`OR EXISTS (
+            SELECT 1 FROM crm_dsh_scenario_users su
+            WHERE su.scenario_id = crm_dsh_standard_scenarios.scenario_id
+              AND su.platform_user_id = ${visibility.platformUserId}
+          )`}
+    )`;
+  }
+
+  /** Loads both grant tables for a batch of rows, so a list read stays two extra queries total. */
+  private async attachScopes(
+    records: readonly DshStandardScenarioRecord[],
+  ): Promise<readonly DshStandardScenarioRecord[]> {
+    if (records.length === 0) return Object.freeze([]);
+    const scenarioIds = records.map((record) => record.scenarioId);
+    const [unitRows, userRows] = await Promise.all([
+      this.database.selectFrom('crm_dsh_scenario_business_units')
+        .select(['scenario_id', 'business_unit_api'])
+        .where('scenario_id', 'in', scenarioIds)
+        .orderBy('business_unit_api')
+        .execute(),
+      this.database.selectFrom('crm_dsh_scenario_users')
+        .select(['scenario_id', 'platform_user_id'])
+        .where('scenario_id', 'in', scenarioIds)
+        .orderBy('platform_user_id')
+        .execute(),
+    ]);
+    const unitsByScenario = new Map<string, string[]>();
+    for (const row of unitRows) {
+      const list = unitsByScenario.get(row.scenario_id) ?? [];
+      list.push(row.business_unit_api);
+      unitsByScenario.set(row.scenario_id, list);
+    }
+    const usersByScenario = new Map<string, string[]>();
+    for (const row of userRows) {
+      const list = usersByScenario.get(row.scenario_id) ?? [];
+      list.push(row.platform_user_id);
+      usersByScenario.set(row.scenario_id, list);
+    }
+    return Object.freeze(records.map((record) => Object.freeze({
+      ...record,
+      businessUnitApis: Object.freeze(unitsByScenario.get(record.scenarioId) ?? []),
+      allowedPlatformUserIds: Object.freeze(usersByScenario.get(record.scenarioId) ?? []),
+    })));
+  }
+
+  public async listScopes(
+    scenarioIds?: readonly string[],
+  ): Promise<ReadonlyMap<string, DshScenarioScopeInput>> {
+    const ids = scenarioIds === undefined ? undefined : [...scenarioIds];
+    if (ids !== undefined && ids.length === 0) return new Map();
+    let unitQuery = this.database.selectFrom('crm_dsh_scenario_business_units')
+      .select(['scenario_id', 'business_unit_api']);
+    let userQuery = this.database.selectFrom('crm_dsh_scenario_users')
+      .select(['scenario_id', 'platform_user_id']);
+    let modeQuery = this.database.selectFrom('crm_dsh_standard_scenarios')
+      .select(['scenario_id', 'scope_mode']);
+    if (ids !== undefined) {
+      unitQuery = unitQuery.where('scenario_id', 'in', ids);
+      userQuery = userQuery.where('scenario_id', 'in', ids);
+      modeQuery = modeQuery.where('scenario_id', 'in', ids);
+    }
+    const [unitRows, userRows, modeRows] = await Promise.all([
+      unitQuery.execute(),
+      userQuery.execute(),
+      modeQuery.execute(),
+    ]);
+    const pending = new Map<string, { mode: DshScenarioScopeMode; units: string[]; users: string[] }>();
+    for (const row of modeRows) {
+      const mode = DSH_SCENARIO_SCOPE_MODES.find((candidate) => candidate === row.scope_mode);
+      if (!mode) {
+        throw new ControlPlaneError(
+          'MCP_CONTROL_PLANE_CONFIGURATION_INVALID',
+          `Stored DSH standard scenario ${row.scenario_id} has an unsupported scope mode.`,
+        );
+      }
+      pending.set(row.scenario_id, { mode, units: [], users: [] });
+    }
+    for (const row of unitRows) pending.get(row.scenario_id)?.units.push(row.business_unit_api);
+    for (const row of userRows) pending.get(row.scenario_id)?.users.push(row.platform_user_id);
+    const scopes = new Map<string, DshScenarioScopeInput>();
+    for (const [scenarioId, entry] of pending) {
+      scopes.set(scenarioId, Object.freeze({
+        scopeMode: entry.mode,
+        businessUnitApis: Object.freeze([...entry.units].sort()),
+        allowedPlatformUserIds: Object.freeze([...entry.users].sort()),
+      }));
+    }
+    return scopes;
   }
 
   public async listDeletedIds(): Promise<readonly string[]> {
@@ -739,13 +873,17 @@ export class MySqlDshScenarioRepository implements DshScenarioRepository {
   public async getById(scenarioId: string): Promise<DshStandardScenarioRecord | undefined> {
     const row = await this.database.selectFrom('crm_dsh_standard_scenarios').selectAll()
       .where('scenario_id', '=', scenarioId).executeTakeFirst();
-    return row ? mapDshScenario(row) : undefined;
+    if (!row) return undefined;
+    const [record] = await this.attachScopes([mapDshScenario(row)]);
+    return record;
   }
 
   public async getByIdForUpdate(scenarioId: string): Promise<DshStandardScenarioRecord | undefined> {
     const row = await this.database.selectFrom('crm_dsh_standard_scenarios').selectAll()
       .where('scenario_id', '=', scenarioId).forUpdate().executeTakeFirst();
-    return row ? mapDshScenario(row) : undefined;
+    if (!row) return undefined;
+    const [record] = await this.attachScopes([mapDshScenario(row)]);
+    return record;
   }
 
   public async insert(input: DshScenarioCreateInput): Promise<DshStandardScenarioRecord> {
@@ -755,6 +893,7 @@ export class MySqlDshScenarioRepository implements DshScenarioRepository {
         title: input.title,
         category: input.category,
         business_system: input.businessSystem,
+        scope_mode: input.scope.scopeMode,
         description: input.description,
         version: input.version,
         revision: input.revision,
@@ -765,6 +904,7 @@ export class MySqlDshScenarioRepository implements DshScenarioRepository {
         created_by_crm_user: input.createdByCrmUser,
         updated_by_platform_uid: input.updatedByPlatformUid,
       }).executeTakeFirstOrThrow();
+      await this.writeScope(input.scenarioId, input.scope);
     } catch (error) {
       throw mapWriteError(error, 'A standard scenario already exists for this scenarioId.');
     }
@@ -776,6 +916,7 @@ export class MySqlDshScenarioRepository implements DshScenarioRepository {
       title: patch.title,
       category: patch.category,
       business_system: patch.businessSystem,
+      scope_mode: patch.scope.scopeMode,
       description: patch.description,
       version: patch.version,
       revision: patch.revision,
@@ -785,7 +926,34 @@ export class MySqlDshScenarioRepository implements DshScenarioRepository {
       updated_by_platform_uid: patch.updatedByPlatformUid,
     }).where('scenario_id', '=', scenarioId).executeTakeFirst();
     if (result.numUpdatedRows === 0n) throw notFound('Standard scenario');
+    await this.writeScope(scenarioId, patch.scope);
     return (await this.getById(scenarioId)) as DshStandardScenarioRecord;
+  }
+
+  /**
+   * Replaces a scenario's grants in place: delete then insert, inside whatever transaction the
+   * caller already opened. Both tables are primary-keyed on `(scenario_id, …)`, so the delete is a
+   * single index range and the insert cannot duplicate a grant.
+   *
+   * An `ALL` scope clears the grants rather than keeping stale ones: leaving them behind would let
+   * a later flip back to `RESTRICTED` silently restore access nobody re-approved.
+   */
+  private async writeScope(scenarioId: string, scope: DshScenarioScopeInput): Promise<void> {
+    await this.database.deleteFrom('crm_dsh_scenario_business_units')
+      .where('scenario_id', '=', scenarioId).execute();
+    await this.database.deleteFrom('crm_dsh_scenario_users')
+      .where('scenario_id', '=', scenarioId).execute();
+    if (scope.scopeMode === 'ALL') return;
+    if (scope.businessUnitApis.length > 0) {
+      await this.database.insertInto('crm_dsh_scenario_business_units')
+        .values(scope.businessUnitApis.map((businessUnitApi) => ({ scenario_id: scenarioId, business_unit_api: businessUnitApi })))
+        .execute();
+    }
+    if (scope.allowedPlatformUserIds.length > 0) {
+      await this.database.insertInto('crm_dsh_scenario_users')
+        .values(scope.allowedPlatformUserIds.map((platformUserId) => ({ scenario_id: scenarioId, platform_user_id: platformUserId })))
+        .execute();
+    }
   }
 
   public async listFiles(scenarioId: string): Promise<readonly DshScenarioFileMetaRecord[]> {
@@ -834,6 +1002,189 @@ export class MySqlDshScenarioRepository implements DshScenarioRepository {
   }
 }
 
+/**
+ * Business units (DSH-02).
+ *
+ * `business_unit_api` is the identifier every visibility decision compares, so the update path has
+ * no way to express a new one: renaming a business unit is a `label` change and nothing else. This
+ * is what lets an operator fix a display name without re-auditing a single scenario grant.
+ *
+ * Deletion is physical and guarded by the caller's reference counts. Disabling a unit is a
+ * different operation: a disabled unit stops appearing in pickers but still resolves for the
+ * scenarios already granted to it, so it can never be used as a substitute for "remove access".
+ */
+export class MySqlBusinessUnitRepository implements BusinessUnitRepository {
+  public constructor(private readonly database: Executor) {}
+
+  public async list(includeDisabled: boolean): Promise<readonly BusinessUnitRecord[]> {
+    let query = this.database.selectFrom('sfoa_business_unit').selectAll();
+    if (!includeDisabled) query = query.where('enabled', '=', 1);
+    const rows = await query.orderBy('business_unit_api').execute();
+    return Object.freeze(rows.map(mapBusinessUnit));
+  }
+
+  public async getByApi(businessUnitApi: string): Promise<BusinessUnitRecord | undefined> {
+    const row = await this.database.selectFrom('sfoa_business_unit').selectAll()
+      .where('business_unit_api', '=', businessUnitApi).executeTakeFirst();
+    return row ? mapBusinessUnit(row) : undefined;
+  }
+
+  public async findExistingApis(businessUnitApis: readonly string[]): Promise<readonly string[]> {
+    if (businessUnitApis.length === 0) return Object.freeze([]);
+    const rows = await this.database.selectFrom('sfoa_business_unit').select('business_unit_api')
+      .where('business_unit_api', 'in', [...businessUnitApis]).execute();
+    return Object.freeze(rows.map((row) => row.business_unit_api));
+  }
+
+  public async create(input: BusinessUnitCreateInput): Promise<BusinessUnitRecord> {
+    try {
+      await this.database.insertInto('sfoa_business_unit').values({
+        business_unit_api: input.businessUnitApi,
+        label: input.label,
+        enabled: input.enabled,
+        remark: input.remark,
+      }).executeTakeFirstOrThrow();
+    } catch (error) {
+      throw mapWriteError(error, 'A business unit already exists for this API code.');
+    }
+    return (await this.getByApi(input.businessUnitApi)) as BusinessUnitRecord;
+  }
+
+  public async update(businessUnitApi: string, input: BusinessUnitUpdateInput): Promise<BusinessUnitRecord> {
+    const result = await this.database.updateTable('sfoa_business_unit').set({
+      label: input.label,
+      enabled: input.enabled,
+      remark: input.remark,
+      row_version: sql`row_version + 1`,
+    }).where('business_unit_api', '=', businessUnitApi)
+      .where('row_version', '=', input.rowVersion).executeTakeFirst();
+    if (result.numUpdatedRows === 0n) {
+      if (!(await this.getByApi(businessUnitApi))) throw notFound('Business unit');
+      throw concurrentModification();
+    }
+    return (await this.getByApi(businessUnitApi)) as BusinessUnitRecord;
+  }
+
+  public async delete(businessUnitApi: string, rowVersion: string): Promise<void> {
+    const result = await this.database.deleteFrom('sfoa_business_unit')
+      .where('business_unit_api', '=', businessUnitApi)
+      .where('row_version', '=', rowVersion).executeTakeFirst();
+    if (result.numDeletedRows === 0n) {
+      if (!(await this.getByApi(businessUnitApi))) throw notFound('Business unit');
+      throw concurrentModification();
+    }
+  }
+
+  public async countScenarioReferences(businessUnitApi: string): Promise<number> {
+    const row = await this.database.selectFrom('crm_dsh_scenario_business_units')
+      .select(sql<string>`COUNT(*)`.as('count'))
+      .where('business_unit_api', '=', businessUnitApi).executeTakeFirstOrThrow();
+    return Number(row.count);
+  }
+
+  public async countUserReferences(businessUnitApi: string): Promise<number> {
+    const row = await this.database.selectFrom('sfoa_platform_user')
+      .select(sql<string>`COUNT(*)`.as('count'))
+      .where('business_unit_api', '=', businessUnitApi).executeTakeFirstOrThrow();
+    return Number(row.count);
+  }
+}
+
+/**
+ * The platform-user registry (DSH-02).
+ *
+ * This class never reads `sfoa_identity_route`: a non-Salesforce user has no route row, and joining
+ * one in would silently hide exactly the users this table exists to represent. Whether a person can
+ * run a Salesforce tool is a separate question answered by a separate repository.
+ */
+export class MySqlPlatformUserRepository implements PlatformUserRepository {
+  public constructor(private readonly database: Executor) {}
+
+  public async list(options: PlatformUserListOptions): Promise<TotalPage<PlatformUserRecord>> {
+    const keyword = options.keyword?.trim();
+    const condition = keyword ? platformUserKeywordCondition(keyword) : undefined;
+    let rowsQuery = this.database.selectFrom('sfoa_platform_user').selectAll();
+    let countQuery = this.database.selectFrom('sfoa_platform_user')
+      .select(sql<string>`COUNT(*)`.as('count'));
+    if (condition) {
+      rowsQuery = rowsQuery.where(condition);
+      countQuery = countQuery.where(condition);
+    }
+    if (options.includeDisabled !== true) {
+      rowsQuery = rowsQuery.where('enabled', '=', 1);
+      countQuery = countQuery.where('enabled', '=', 1);
+    }
+    if (options.businessUnitApi !== undefined) {
+      rowsQuery = rowsQuery.where('business_unit_api', '=', options.businessUnitApi);
+      countQuery = countQuery.where('business_unit_api', '=', options.businessUnitApi);
+    }
+    const [rows, count] = await Promise.all([
+      rowsQuery.orderBy('platform_user_id').limit(options.limit).offset(options.offset).execute(),
+      countQuery.executeTakeFirstOrThrow(),
+    ]);
+    const items = Object.freeze(rows.map(mapPlatformUser));
+    const total = Number(count.count);
+    const hasMore = options.offset + items.length < total;
+    return Object.freeze({
+      items,
+      total,
+      limit: options.limit,
+      offset: options.offset,
+      count: items.length,
+      hasMore,
+      nextOffset: hasMore ? options.offset + items.length : null,
+    });
+  }
+
+  public async getByPlatformUserId(platformUserId: string): Promise<PlatformUserRecord | undefined> {
+    const row = await this.database.selectFrom('sfoa_platform_user').selectAll()
+      .where('platform_user_id', '=', platformUserId).executeTakeFirst();
+    return row ? mapPlatformUser(row) : undefined;
+  }
+
+  public async create(input: PlatformUserCreateInput): Promise<PlatformUserRecord> {
+    try {
+      await this.database.insertInto('sfoa_platform_user').values({
+        platform_user_id: input.platformUserId,
+        user_name: input.userName,
+        business_unit_api: input.businessUnitApi,
+        enabled: input.enabled,
+        source: input.source,
+        remark: input.remark,
+      }).executeTakeFirstOrThrow();
+    } catch (error) {
+      throw mapWriteError(error, 'A platform user profile already exists for this platform user.');
+    }
+    return (await this.getByPlatformUserId(input.platformUserId)) as PlatformUserRecord;
+  }
+
+  public async update(platformUserId: string, input: PlatformUserUpdateInput): Promise<PlatformUserRecord> {
+    const result = await this.database.updateTable('sfoa_platform_user').set({
+      user_name: input.userName,
+      business_unit_api: input.businessUnitApi,
+      enabled: input.enabled,
+      remark: input.remark,
+      row_version: sql`row_version + 1`,
+    }).where('platform_user_id', '=', platformUserId)
+      .where('row_version', '=', input.rowVersion).executeTakeFirst();
+    if (result.numUpdatedRows === 0n) {
+      if (!(await this.getByPlatformUserId(platformUserId))) throw notFound('Platform user');
+      throw concurrentModification();
+    }
+    return (await this.getByPlatformUserId(platformUserId)) as PlatformUserRecord;
+  }
+
+  public async delete(platformUserId: string, rowVersion: string): Promise<void> {
+    const result = await this.database.deleteFrom('sfoa_platform_user')
+      .where('platform_user_id', '=', platformUserId)
+      .where('row_version', '=', rowVersion).executeTakeFirst();
+    if (result.numDeletedRows === 0n) {
+      if (!(await this.getByPlatformUserId(platformUserId))) throw notFound('Platform user');
+      throw concurrentModification();
+    }
+  }
+}
+
 export function createMySqlRepositories(database: Executor): ControlPlaneRepositoriesWithAuditTrace {
   const auditRepository = new MySqlAuditRepository(database);
   return Object.freeze({
@@ -848,6 +1199,8 @@ export function createMySqlRepositories(database: Executor): ControlPlaneReposit
     audits: auditRepository,
     auditTraces: auditRepository,
     dshScenarios: new MySqlDshScenarioRepository(database),
+    businessUnits: new MySqlBusinessUnitRepository(database),
+    platformUsers: new MySqlPlatformUserRepository(database),
   });
 }
 
@@ -922,6 +1275,13 @@ function mapDshScenario(row: Selectable<DshStandardScenarioTable>): DshStandardS
       `Stored DSH standard scenario ${row.scenario_id} has an unsupported status.`,
     );
   }
+  const scopeMode = DSH_SCENARIO_SCOPE_MODES.find((candidate) => candidate === row.scope_mode);
+  if (!scopeMode) {
+    throw new ControlPlaneError(
+      'MCP_CONTROL_PLANE_CONFIGURATION_INVALID',
+      `Stored DSH standard scenario ${row.scenario_id} has an unsupported scope mode.`,
+    );
+  }
   const scenarioPayload = parseStoredJson(row.scenario_payload);
   return Object.freeze({
     scenarioId: row.scenario_id,
@@ -938,6 +1298,11 @@ function mapDshScenario(row: Selectable<DshStandardScenarioTable>): DshStandardS
     scenarioPayload,
     presetAttachments: mapDshPresetAttachments(row.scenario_id, row.preset_attachments),
     status,
+    scopeMode,
+    // Grants live in their own tables and are attached by the repository after the row read; a
+    // bare map is the honest "not loaded yet" state, never "this scenario has no grants".
+    businessUnitApis: Object.freeze([]),
+    allowedPlatformUserIds: Object.freeze([]),
     createdByPlatformUid: row.created_by_platform_uid,
     createdByCrmUser: row.created_by_crm_user,
     updatedByPlatformUid: row.updated_by_platform_uid,
@@ -1104,6 +1469,51 @@ function page<T>(rows: readonly T[], options: ListOptions): Page<T> {
     items, limit: options.limit, offset: options.offset, count: items.length, hasMore,
     nextOffset: hasMore ? options.offset + items.length : null,
   });
+}
+
+function mapBusinessUnit(row: Selectable<BusinessUnitTable>): BusinessUnitRecord {
+  return Object.freeze({
+    id: String(row.id),
+    businessUnitApi: row.business_unit_api,
+    label: row.label,
+    enabled: Boolean(row.enabled),
+    remark: row.remark,
+    rowVersion: String(row.row_version),
+    createdAt: toIso(row.created_at),
+    updatedAt: toIso(row.updated_at),
+  });
+}
+
+function mapPlatformUser(row: Selectable<PlatformUserTable>): PlatformUserRecord {
+  const source = PLATFORM_USER_SOURCES.find((candidate) => candidate === row.source);
+  if (!source) {
+    throw new ControlPlaneError(
+      'MCP_CONTROL_PLANE_CONFIGURATION_INVALID',
+      `Stored platform user ${row.platform_user_id} has an unsupported source.`,
+    );
+  }
+  return Object.freeze({
+    id: String(row.id),
+    platformUserId: row.platform_user_id,
+    userName: row.user_name,
+    businessUnitApi: row.business_unit_api,
+    enabled: Boolean(row.enabled),
+    source,
+    remark: row.remark,
+    rowVersion: String(row.row_version),
+    createdAt: toIso(row.created_at),
+    updatedAt: toIso(row.updated_at),
+  });
+}
+
+function platformUserKeywordCondition(keyword: string) {
+  const escaped = keyword.toLocaleLowerCase('en-US').replace(/[!%_]/gu, (value) => `!${value}`);
+  const pattern = `%${escaped}%`;
+  return sql<boolean>`(
+    LOWER(platform_user_id) LIKE ${pattern} ESCAPE '!'
+    OR LOWER(user_name) LIKE ${pattern} ESCAPE '!'
+    OR LOWER(remark) LIKE ${pattern} ESCAPE '!'
+  )`;
 }
 
 function identityRouteKeywordCondition(keyword: string) {

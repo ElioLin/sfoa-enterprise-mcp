@@ -11,7 +11,9 @@ import {
   type ControlPlaneRepositoriesWithAuditTrace,
   type DiagnosticConfigRecord,
   type DmlPolicyRecord,
+  type BusinessUnitRepository,
   type DshScenarioRepository,
+  type PlatformUserRepository,
   type IdentityCredentialRecord,
   type IdentityRouteRecord,
   type IdentityRouteListOptions,
@@ -630,6 +632,44 @@ function createOptions(password: string, repositories: ControlPlaneRepositoriesW
     updateDiagnostic: async (input) => diagnosticRecord({ ...input, rowVersion: '1' }),
     recordDiagnosticVerification: async () => diagnosticRecord({ rowVersion: '2' }),
     updateRuntimeSetting: async (key, value) => Object.freeze({ settingKey: key, settingValue: value, rowVersion: '1', updatedAt: now }),
+    // DSH-02 registers. These delegate to the in-memory repositories so the HTTP contract
+    // (status codes, envelopes, guards) is exercised end to end rather than asserted against a stub.
+    listBusinessUnits: async (includeDisabled) =>
+      includeDisabled ? repositories.businessUnits.list(true) : repositories.businessUnits.list(false),
+    createBusinessUnit: async (input) => repositories.businessUnits.create(input),
+    updateBusinessUnit: async (businessUnitApi, input) => repositories.businessUnits.update(businessUnitApi, input),
+    deleteBusinessUnit: async (businessUnitApi, rowVersion) => repositories.businessUnits.delete(businessUnitApi, rowVersion),
+    listPlatformUsers: async (options) => repositories.platformUsers.list(options),
+    createPlatformUser: async (input) => repositories.platformUsers.create(input),
+    updatePlatformUser: async (platformUserId, input) => repositories.platformUsers.update(platformUserId, input),
+    deletePlatformUser: async (platformUserId, rowVersion) => repositories.platformUsers.delete(platformUserId, rowVersion),
+    importPlatformUsers: async (csv) => {
+      const rows = csv.split(/\r?\n/u).map((line) => line.trim()).filter((line) => line !== '' && !line.startsWith('#'));
+      let created = 0;
+      const errors: { line: number; message: string }[] = [];
+      for (const [index, row] of rows.entries()) {
+        const cells = row.split(',').map((cell) => cell.trim());
+        const [platformUserId, userName, businessUnitApi] = cells;
+        if (!platformUserId || !userName) {
+          errors.push({ line: index + 1, message: 'platformUserId and userName are required.' });
+          continue;
+        }
+        if (await repositories.platformUsers.getByPlatformUserId(platformUserId)) {
+          errors.push({ line: index + 1, message: `${platformUserId} already exists.` });
+          continue;
+        }
+        await repositories.platformUsers.create({
+          platformUserId,
+          userName,
+          businessUnitApi: businessUnitApi && businessUnitApi !== '' ? businessUnitApi : null,
+          enabled: true,
+          source: 'MANUAL',
+          remark: null,
+        });
+        created += 1;
+      }
+      return Object.freeze({ created, updated: 0, skipped: errors.length, errors: Object.freeze(errors) });
+    },
   };
   return Object.freeze({
     config,
@@ -769,6 +809,8 @@ function createRepositories(
       countSince: async () => Object.freeze({ total: 0, pass: 0, blocked: 0, error: 0, unknown: 0 }),
     },
     dshScenarios: createDshScenarioRepository(),
+    businessUnits: createBusinessUnitRepository(),
+    platformUsers: createPlatformUserRepository(),
     auditTraces: {
       createCall: async (input) => auditRecord(String(++auditId), { ...input, channel: 'MCP', auditKind: 'MCP_TOOL_CALL' }),
       getByPublicAuditId: async () => undefined,
@@ -797,11 +839,49 @@ function createDshScenarioRepository(): DshScenarioRepository {
     getByIdForUpdate: async () => undefined,
     insert: unused,
     update: unused,
+    listScopes: async () => new Map(),
     listFiles: async () => Object.freeze([]),
     getFile: async () => undefined,
     insertFile: unused,
     deleteFile: unused,
     deleteFilesForScenario: async () => 0,
+  });
+}
+
+/**
+ * The Admin route suite never touches business units or platform users; both stubs answer empty so
+ * that a DSH identity resolution cannot silently succeed on fabricated data.
+ */
+function createBusinessUnitRepository(): BusinessUnitRepository {
+  const unused = async (): Promise<never> => { throw new Error('Business units are not used by the Admin route suite.'); };
+  return Object.freeze({
+    list: async () => Object.freeze([]),
+    getByApi: async () => undefined,
+    findExistingApis: async () => Object.freeze([]),
+    create: unused,
+    update: unused,
+    delete: unused,
+    countScenarioReferences: async () => 0,
+    countUserReferences: async () => 0,
+  });
+}
+
+function createPlatformUserRepository(): PlatformUserRepository {
+  const unused = async (): Promise<never> => { throw new Error('Platform users are not used by the Admin route suite.'); };
+  return Object.freeze({
+    list: async (options: Readonly<{ limit: number; offset: number }>) => Object.freeze({
+      items: Object.freeze([]),
+      total: 0,
+      limit: options.limit,
+      offset: options.offset,
+      count: 0,
+      hasMore: false,
+      nextOffset: null,
+    }),
+    getByPlatformUserId: async () => undefined,
+    create: unused,
+    update: unused,
+    delete: unused,
   });
 }
 

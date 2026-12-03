@@ -8,11 +8,14 @@ import {
   dshScenarioIdSchema,
   dshScenarioListQuerySchema,
   dshScenarioUpdateSchema,
+  isDshScenarioVisibleTo,
   type DshAttachmentMutationResponse,
+  type DshBusinessUnitOption,
   type DshDeletedScenarioResponse,
   type DshScenarioListResponse,
   type DshScenarioResponse,
   type DshScenarioService,
+  type DshStandardScenarioRecord,
 } from '@sfoa/control-plane';
 import { redactSensitiveText } from '@sfoa/identity-runtime';
 import { ZodError, type ZodTypeAny } from 'zod';
@@ -44,6 +47,8 @@ import { resolveDshScenarioActor, type DshActorResolution, type DshActorResolver
 export const DSH_API_PREFIX = '/api/dsh';
 /** Reserved because `GET /api/dsh/scenarios/permission` would otherwise be a scenario lookup. */
 export const DSH_PERMISSION_SEGMENT = 'permission';
+/** The business-unit vocabulary a plugin reads instead of hard-coding its own list. */
+export const DSH_BUSINESS_UNITS_SEGMENT = 'business-units';
 
 const MAX_JSON_BODY_BYTES = 1_048_576;
 const MAX_MULTIPART_OVERHEAD_BYTES = 65_536;
@@ -112,6 +117,9 @@ export async function handleDshScenarioRequest(options: DshScenarioRouterOptions
       case 'PERMISSION':
         writeJson(response, 200, resolution.auth);
         return;
+      case 'BUSINESS_UNITS':
+        await handleBusinessUnits(options, resolution);
+        return;
       case 'SCENARIO':
         if (request.method === 'PUT') {
           await handleUpdate(options, resolution, route.scenarioId, body);
@@ -150,17 +158,66 @@ async function handleList(options: DshScenarioRouterOptions, resolution: DshActo
   const query = parseWithSchema(dshScenarioListQuerySchema, queryObject(options.url));
   // Archived scenarios are unpublished drafts: only a caller that could edit them may list them.
   const includeArchived = query.includeArchived && resolution.auth.canManageStandardScenario;
+  const visibility = visibleScope(resolution);
   const result = await options.service.list({
     includeArchived,
     includeDeleted: query.includeDeleted,
     ...(query.businessSystem === undefined ? {} : { businessSystem: query.businessSystem }),
+    // DSH-02: a manager sees the whole catalogue (the Console must be able to administer any
+    // scenario); everybody else, including an unauthenticated caller, is filtered. An
+    // unauthenticated caller resolves to {null, null}, which matches only `ALL` scenarios.
+    ...(visibility === undefined ? {} : { visibility }),
   });
   const body: DshScenarioListResponse = Object.freeze({
     auth: resolution.auth,
-    scenarios: result.scenarios,
+    scenarios: Object.freeze(result.scenarios.map((scenario) => serializeForCaller(scenario, resolution))),
     deletedScenarioIds: result.deletedScenarioIds,
   });
   writeJson(options.response, 200, body);
+}
+
+/**
+ * The scope filter for this caller, or `undefined` when nothing should be filtered.
+ *
+ * `undefined` is reserved for a caller that may manage scenarios: an Admin session and a route
+ * holder with `canManageDshScenarios`. Everyone else gets an explicit filter, so "forgot to pass
+ * the filter" cannot degrade into "saw everything".
+ */
+function visibleScope(
+  resolution: DshActorResolution,
+): Readonly<{ businessUnitApi: string | null; platformUserId: string | null }> | undefined {
+  if (resolution.auth.canManageStandardScenario) return undefined;
+  return Object.freeze({
+    businessUnitApi: resolution.auth.businessUnitApi,
+    platformUserId: resolution.auth.platformUserId,
+  });
+}
+
+/**
+ * The allow-list names other employees, so it is returned only to a caller who can administer the
+ * scenario. Everything else about the scope stays visible: a consumer is entitled to know that a
+ * scenario is restricted and which business units it is for.
+ */
+function serializeForCaller(
+  scenario: DshStandardScenarioRecord,
+  resolution: DshActorResolution,
+): DshStandardScenarioRecord {
+  if (resolution.auth.canManageStandardScenario) return scenario;
+  if (scenario.allowedPlatformUserIds.length === 0) return scenario;
+  return Object.freeze({ ...scenario, allowedPlatformUserIds: Object.freeze([]) });
+}
+
+async function handleBusinessUnits(
+  options: DshScenarioRouterOptions,
+  resolution: DshActorResolution,
+): Promise<void> {
+  // An unauthenticated caller gets an empty list rather than an error: this endpoint is a picker,
+  // and failing it would break a plugin screen that is otherwise rendering fine. The `auth` block
+  // in the response tells the client why the list is empty.
+  const businessUnits: readonly DshBusinessUnitOption[] = resolution.auth.authenticated
+    ? await options.service.listBusinessUnits()
+    : Object.freeze([]);
+  writeJson(options.response, 200, Object.freeze({ auth: resolution.auth, businessUnits }));
 }
 
 async function handleCreate(
@@ -171,7 +228,10 @@ async function handleCreate(
   assertCanManage(options, resolution);
   const input = parseWithSchema(dshScenarioCreateSchema, requireJsonBody(body));
   const scenario = await options.service.create(input, resolution.actor);
-  const responseBody: DshScenarioResponse = Object.freeze({ auth: resolution.auth, scenario });
+  const responseBody: DshScenarioResponse = Object.freeze({
+    auth: resolution.auth,
+    scenario: serializeForCaller(scenario, resolution),
+  });
   writeJson(options.response, 201, responseBody);
 }
 
@@ -184,7 +244,10 @@ async function handleUpdate(
   assertCanManage(options, resolution);
   const input = parseWithSchema(dshScenarioUpdateSchema, requireJsonBody(body));
   const scenario = await options.service.update(scenarioId, input, resolution.actor);
-  const responseBody: DshScenarioResponse = Object.freeze({ auth: resolution.auth, scenario });
+  const responseBody: DshScenarioResponse = Object.freeze({
+    auth: resolution.auth,
+    scenario: serializeForCaller(scenario, resolution),
+  });
   writeJson(options.response, 200, responseBody);
 }
 
@@ -260,6 +323,16 @@ async function handleDownload(
   if (scenario.status === 'ARCHIVED' && !resolution.auth.canManageStandardScenario) {
     throw new DshHttpError('DSH_SCENARIO_NOT_FOUND', 'Standard scenario is not published.', 404);
   }
+  // DSH-02: the download must honour the same scope as the list. Without this, a business unit or
+  // an allow-list entry would be decorative — anyone holding the id could still fetch the bytes.
+  // 404 rather than 403 for the same reason the list simply omits it: the existence of a scenario
+  // the caller cannot see is itself information.
+  if (!resolution.auth.canManageStandardScenario && !isDshScenarioVisibleTo(scenario, {
+    businessUnitApi: resolution.auth.businessUnitApi,
+    platformUserId: resolution.auth.platformUserId,
+  })) {
+    throw new DshHttpError('DSH_SCENARIO_NOT_FOUND', 'Standard scenario was not found.', 404);
+  }
   const file = await options.service.getAttachment(scenarioId, attachmentId);
   if (!file) throw new DshHttpError('DSH_SCENARIO_NOT_FOUND', 'Preset attachment was not found.', 404);
 
@@ -308,6 +381,7 @@ function assertAdminMutationGuards(options: DshScenarioRouterOptions, resolution
 type DshRoute =
   | Readonly<{ kind: 'COLLECTION' }>
   | Readonly<{ kind: 'PERMISSION' }>
+  | Readonly<{ kind: 'BUSINESS_UNITS' }>
   | Readonly<{ kind: 'SCENARIO'; scenarioId: string }>
   | Readonly<{ kind: 'UPLOAD'; scenarioId: string }>
   | Readonly<{ kind: 'ATTACHMENT'; scenarioId: string; attachmentId: string }>;
@@ -315,6 +389,7 @@ type DshRoute =
 function matchDshRoute(pathname: string): DshRoute {
   if (!isDshApiPath(pathname)) throw notFound();
   const rest = pathname.slice(DSH_API_PREFIX.length).replace(/^\/+/u, '').replace(/\/+$/u, '');
+  if (rest === DSH_BUSINESS_UNITS_SEGMENT) return Object.freeze({ kind: 'BUSINESS_UNITS' });
   if (rest !== 'scenarios' && !rest.startsWith('scenarios/')) throw notFound();
   const parts = rest.split('/').map(decodePathSegment);
   if (parts[0] !== 'scenarios') throw notFound();
@@ -340,7 +415,7 @@ function matchDshRoute(pathname: string): DshRoute {
 function assertMethodAllowed(route: DshRoute, method: string | undefined): void {
   const allowed: readonly string[] = route.kind === 'COLLECTION'
     ? ['GET', 'POST']
-    : route.kind === 'PERMISSION'
+    : route.kind === 'PERMISSION' || route.kind === 'BUSINESS_UNITS'
       ? ['GET']
       : route.kind === 'UPLOAD'
           ? ['POST']

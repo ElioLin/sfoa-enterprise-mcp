@@ -10,6 +10,9 @@ import {
   ADMIN_API_PREFIX,
   ADMIN_CSRF_HEADER,
   adminAuditQuerySchema,
+  adminBusinessUnitCreateSchema,
+  adminBusinessUnitListQuerySchema,
+  adminBusinessUnitUpdateSchema,
   adminDiagnosticConfigUpdateSchema,
   adminDmlPolicyCreateSchema,
   adminDmlPolicyUpdateSchema,
@@ -24,6 +27,10 @@ import {
   adminIdentityRouteUpdateSchema,
   adminLoginInputSchema,
   adminPaginationQuerySchema,
+  adminPlatformUserCreateSchema,
+  adminPlatformUserImportSchema,
+  adminPlatformUserListQuerySchema,
+  adminPlatformUserUpdateSchema,
   adminRuntimeSettingKeySchema,
   adminRuntimeSettingUpdateSchemas,
   adminSoftDisableSchema,
@@ -31,6 +38,8 @@ import {
   adminToolNamePathSchema,
   ControlPlaneAdminService,
   ControlPlaneError,
+  dshBusinessUnitApiSchema,
+  platformUserIdSchema,
   type AdminIdentityCredentialResponse,
   type AdminIdentityRouteBatchVerifyResponse,
   type AdminIdentityRouteBatchVerifyRow,
@@ -52,7 +61,7 @@ import {
 } from '@sfoa/control-plane';
 import type { IdentityRuntime } from '@sfoa/identity-runtime';
 import type { BuntuTokenValidator, UpstreamInventoryComparison } from '@sfoa/mcp-server';
-import { z, ZodError, type ZodType } from 'zod';
+import { z, ZodError, type ZodType, type ZodTypeDef } from 'zod';
 import { AdminSessionManager, LoginRateLimiter, type AdminSession } from './auth.js';
 import type { AdminAccount, AdminApiConfig } from './config.js';
 import { AdminHttpError, invalidAdminInput, mapAdminError } from './errors.js';
@@ -132,6 +141,15 @@ export type StartAdminApiServerOptions = Readonly<{
     | 'updateDiagnostic'
     | 'recordDiagnosticVerification'
     | 'updateRuntimeSetting'
+    | 'listBusinessUnits'
+    | 'createBusinessUnit'
+    | 'updateBusinessUnit'
+    | 'deleteBusinessUnit'
+    | 'listPlatformUsers'
+    | 'createPlatformUser'
+    | 'updatePlatformUser'
+    | 'deletePlatformUser'
+    | 'importPlatformUsers'
   >;
   identityRuntime: IdentityRuntime;
   /**
@@ -582,6 +600,109 @@ async function dispatchAuthenticated(
     const input = parseWithSchema(adminSoftDisableSchema, await readJsonBody(request));
     await options.adminService.deleteIdentityRoute(id, input.rowVersion, session.username);
     writeJson(response, 200, { status: 'DELETED', routeId: id });
+    return;
+  }
+
+  // ── DSH-02: business units ──────────────────────────────────────────────────────────────────
+
+  if (path === `${ADMIN_API_PREFIX}/business-units`) {
+    if (request.method === 'GET') {
+      const query = parseWithSchema(adminBusinessUnitListQuerySchema, queryObject(url));
+      const items = await options.adminService.listBusinessUnits(query.includeDisabled);
+      writeJson(response, 200, Object.freeze({ items }));
+      return;
+    }
+    assertMethod(request, 'POST');
+    assertNoQuery(url);
+    const input = parseWithSchema(adminBusinessUnitCreateSchema, await readJsonBody(request));
+    const created = await options.adminService.createBusinessUnit({
+      businessUnitApi: input.businessUnitApi,
+      label: input.label,
+      enabled: input.enabled,
+      remark: input.remark ?? null,
+    }, session.username);
+    writeJson(response, 201, created);
+    return;
+  }
+
+  const businessUnitMatch = matchCodedResourcePath(path, 'business-units');
+  if (businessUnitMatch) {
+    const businessUnitApi = parseWithSchema(dshBusinessUnitApiSchema, businessUnitMatch);
+    assertNoQuery(url);
+    if (request.method === 'PUT') {
+      const input = parseWithSchema(adminBusinessUnitUpdateSchema, await readJsonBody(request));
+      writeJson(response, 200, await options.adminService.updateBusinessUnit(businessUnitApi, {
+        label: input.label,
+        enabled: input.enabled,
+        remark: input.remark ?? null,
+        rowVersion: input.rowVersion,
+      }, session.username));
+      return;
+    }
+    assertMethod(request, 'DELETE');
+    const input = parseWithSchema(adminSoftDisableSchema, await readJsonBody(request));
+    await options.adminService.deleteBusinessUnit(businessUnitApi, input.rowVersion, session.username);
+    writeJson(response, 200, { status: 'DELETED', businessUnitApi });
+    return;
+  }
+
+  // ── DSH-02: platform users ──────────────────────────────────────────────────────────────────
+
+  if (path === `${ADMIN_API_PREFIX}/platform-users`) {
+    if (request.method === 'GET') {
+      const query = parseWithSchema(adminPlatformUserListQuerySchema, queryObject(url));
+      const page = await options.adminService.listPlatformUsers({
+        ...(query.keyword ? { keyword: query.keyword } : {}),
+        ...(query.businessUnitApi ? { businessUnitApi: query.businessUnitApi } : {}),
+        includeDisabled: query.includeDisabled,
+        limit: query.limit ?? 25,
+        offset: query.offset ?? 0,
+      });
+      writeJson(response, 200, page);
+      return;
+    }
+    assertMethod(request, 'POST');
+    assertNoQuery(url);
+    const input = parseWithSchema(adminPlatformUserCreateSchema, await readJsonBody(request));
+    const created = await options.adminService.createPlatformUser({
+      platformUserId: input.platformUserId,
+      userName: input.userName,
+      businessUnitApi: input.businessUnitApi,
+      enabled: input.enabled,
+      source: 'MANUAL',
+      remark: input.remark ?? null,
+    }, session.username);
+    writeJson(response, 201, created);
+    return;
+  }
+
+  if (path === `${ADMIN_API_PREFIX}/platform-users/import`) {
+    assertMethod(request, 'POST');
+    assertNoQuery(url);
+    const input = parseWithSchema(adminPlatformUserImportSchema, await readJsonBody(request));
+    writeJson(response, 200, await options.adminService.importPlatformUsers(input.csv, session.username));
+    return;
+  }
+
+  const platformUserMatch = matchCodedResourcePath(path, 'platform-users');
+  if (platformUserMatch) {
+    const platformUserId = parseWithSchema(platformUserIdSchema, platformUserMatch);
+    assertNoQuery(url);
+    if (request.method === 'PUT') {
+      const input = parseWithSchema(adminPlatformUserUpdateSchema, await readJsonBody(request));
+      writeJson(response, 200, await options.adminService.updatePlatformUser(platformUserId, {
+        userName: input.userName,
+        businessUnitApi: input.businessUnitApi,
+        enabled: input.enabled,
+        remark: input.remark ?? null,
+        rowVersion: input.rowVersion,
+      }, session.username));
+      return;
+    }
+    assertMethod(request, 'DELETE');
+    const input = parseWithSchema(adminSoftDisableSchema, await readJsonBody(request));
+    await options.adminService.deletePlatformUser(platformUserId, input.rowVersion, session.username);
+    writeJson(response, 200, { status: 'DELETED', platformUserId });
     return;
   }
 
@@ -1061,7 +1182,12 @@ function workBuddyJson(url: string, token: string): string {
   }, null, 2);
 }
 
-function parseWithSchema<T>(schema: ZodType<T>, value: unknown): T {
+/**
+ * The input side is pinned to `unknown` on purpose. Several Admin contracts default or transform
+ * their input (`z.coerce`, `z.preprocess`, `.default()`), so their input type is wider than their
+ * output type. Narrowing inference to the output keeps `T` exact for callers.
+ */
+function parseWithSchema<T>(schema: ZodType<T, ZodTypeDef, unknown>, value: unknown): T {
   const result = schema.safeParse(value);
   if (!result.success) throw invalidAdminInput(result.error);
   return result.data;
@@ -1170,6 +1296,26 @@ function matchRouteCredentialPath(
   }
 }
 
+/**
+ * `/admin/api/<resource>/<code>` where the code is a single, URL-encoded, non-empty segment.
+ *
+ * Business-unit codes and platform user ids are text keys, not numeric row ids, so they cannot go
+ * through `matchResourcePath`/`adminIdPathSchema` — and `:` `/` are legal in a business-unit code,
+ * which is exactly why the segment is decoded here before it is validated against its own schema.
+ */
+function matchCodedResourcePath(path: string, resource: string): string | undefined {
+  const prefix = `${ADMIN_API_PREFIX}/${resource}/`;
+  if (!path.startsWith(prefix)) return undefined;
+  const rest = path.slice(prefix.length);
+  if (rest.length === 0 || rest.includes('/')) return undefined;
+  try {
+    const code = decodeURIComponent(rest);
+    return code.length > 0 ? code : undefined;
+  } catch {
+    throw new AdminHttpError('MCP_ADMIN_REQUEST_INVALID', 'Path identifier encoding is invalid.', 400);
+  }
+}
+
 function assertMethod(request: IncomingMessage, expected: string): void {
   if (request.method !== expected) {
     throw new AdminHttpError('MCP_ADMIN_METHOD_NOT_ALLOWED', `This endpoint requires ${expected}.`, 405);
@@ -1249,6 +1395,10 @@ function dshActorDeps(options: StartAdminApiServerOptions, sessions: AdminSessio
     sessions,
     identityRoutes: options.store.repositories.identityRoutes,
     credentials: options.store.repositories.identityCredentials,
+    // DSH-02: the registry and the business-unit table decide *what* a caller may see, while the
+    // identity route above still decides *whether* they may write. Both are read here, once.
+    platformUsers: options.store.repositories.platformUsers,
+    businessUnits: options.store.repositories.businessUnits,
     ...(options.dsh.buntuValidator ? { buntuValidator: options.dsh.buntuValidator } : {}),
     platformIdentityHeaders: options.dsh.platformIdentityHeaders,
     authMode: options.dsh.authMode,

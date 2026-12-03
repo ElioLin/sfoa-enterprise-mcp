@@ -10,6 +10,8 @@ describe('zh-CN Admin presentation contract', () => {
     expect(ADMIN_NAVIGATION.map(({ key, label }) => [key, label])).toEqual([
       ['/dashboard', '运行概览'],
       ['/identity-routes', '用户身份路由'],
+      ['/platform-users', '用户与事业体'],
+      ['/business-units', '事业体管理'],
       ['/standard-scenarios', '标准场景管理'],
       ['/tool-governance', '工具治理'],
       ['/dml-policies', 'DML 操作策略'],

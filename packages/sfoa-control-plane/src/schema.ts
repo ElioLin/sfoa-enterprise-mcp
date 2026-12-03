@@ -28,6 +28,12 @@ export interface DshStandardScenarioTable {
    * the plugin's `pick()` reads that one first.
    */
   business_system: string;
+  /**
+   * DSH-02. Who may see the scenario. ALL preserves the pre-scope contract; RESTRICTED is resolved
+   * against `crm_dsh_scenario_business_units` and `crm_dsh_scenario_users`. The payload carries a
+   * mirror, but this column is authoritative.
+   */
+  scope_mode: 'ALL' | 'RESTRICTED';
   description: string;
   version: string;
   revision: number;
@@ -50,6 +56,45 @@ export interface DshScenarioFileTable {
   file_size: number;
   sha256: string;
   file_content: Buffer;
+  created_at: GeneratedTimestamp;
+}
+
+export interface BusinessUnitTable {
+  id: Generated<string>;
+  /** Matching key for every visibility decision. Immutable after creation. */
+  business_unit_api: string;
+  /** Display name only; renaming never changes access. */
+  label: string;
+  enabled: BooleanNumber;
+  remark: string | null;
+  row_version: Generated<string>;
+  created_at: GeneratedTimestamp;
+  updated_at: GeneratedTimestamp;
+}
+
+export interface PlatformUserTable {
+  id: Generated<string>;
+  platform_user_id: string;
+  user_name: string;
+  /** NULL means registered but not yet classified; such a user only sees ALL scenarios. */
+  business_unit_api: string | null;
+  enabled: BooleanNumber;
+  source: 'MANUAL' | 'ROUTE_AUTO' | 'ROUTE_BACKFILL';
+  remark: string | null;
+  row_version: Generated<string>;
+  created_at: GeneratedTimestamp;
+  updated_at: GeneratedTimestamp;
+}
+
+export interface DshScenarioBusinessUnitTable {
+  scenario_id: string;
+  business_unit_api: string;
+  created_at: GeneratedTimestamp;
+}
+
+export interface DshScenarioUserTable {
+  scenario_id: string;
+  platform_user_id: string;
   created_at: GeneratedTimestamp;
 }
 
@@ -279,6 +324,10 @@ export interface ControlPlaneDatabase {
   sfoa_schema_migration: SchemaMigrationTable;
   crm_dsh_standard_scenarios: DshStandardScenarioTable;
   crm_dsh_scenario_files: DshScenarioFileTable;
+  crm_dsh_scenario_business_units: DshScenarioBusinessUnitTable;
+  crm_dsh_scenario_users: DshScenarioUserTable;
+  sfoa_business_unit: BusinessUnitTable;
+  sfoa_platform_user: PlatformUserTable;
 }
 
 export interface UiSnapshotTable {

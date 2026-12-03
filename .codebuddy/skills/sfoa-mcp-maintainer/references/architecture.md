@@ -44,15 +44,15 @@ authorizes/blocks DML. UPDATE has no hypothetical Edit Dynamic Forms resolver.
 - Admin: separate authenticated Admin API and React Web; browser never receives Salesforce/database/runtime secrets.
 - Console accounts: the Admin API authorizes every Console request against a module list, so the browser is a convenience layer and never the boundary. `SFOA_ADMIN_USERNAME`/`SFOA_ADMIN_PASSWORD` is the bootstrap Admin and short-circuits the gate (`fullAccess`, keeping its historical 404 for an unknown path and 405 for a wrong method); `SFOA_ADMIN_ADDITIONAL_ACCOUNTS_JSON` registers restricted accounts, each naming the Console **modules** it may use. A module is an explicit `(method, path)` set over `/admin/api` with default-deny, so an endpoint matching no module is refused 403 `MCP_ADMIN_FORBIDDEN` — written to stderr and deliberately not persisted, because a refused request is not an Admin action. Whole-segment matching and the method in the pattern mean a read grant never implies the write on the same path. Five read-only cross-module closures exist on purpose (the identity-route Drawer's `GET /system/settings`; the connector JSON's `GET /system/status`, `GET /tools` and the DML-policy list) and are asserted to be the only ones. `SFOA_ADMIN_ADDITIONAL_ACCOUNTS_JSON` fails startup on any invalid value and is frozen at process start, so it needs an Admin API restart like the Admin credentials beside it. `AdminSessionDto.modules` is required and drives the Console's navigation, its landing page, and an in-place 403; `actor_admin` (migration 015) attributes `ADMIN_ACTION` rows to a Console account. See ADR-0034 in `docs/sfoa/adr/ADR-0034-scoped-console-accounts.md`.
 
-- DSH standard scenarios: `sfoa_identity_route.can_manage_dsh_scenarios` is the whole grant — a
-  platform user's authority to publish/edit/delete DSH plugin standard scenarios is a column on the
-  same row that already decides their Salesforce identity, never a second table. The plugin surface
-  `/api/dsh/**` (served by the Admin API process) resolves an actor from four carriers in order: a
-  Buntu token via the runtime's own validator, a USER_BOUND credential by digest, the Admin session
-  cookie, or — only under `internal_bearer` *and* with the shared `MCP_CLIENT_TOKEN` presented — a
-  platform identity header. An unsigned header is never an identity, which is what keeps the last
-  carrier from becoming a bypass. Reads never fail on identity: they answer the `PUBLISHED`
-  catalogue with `auth.authenticated: false`. Writes fail with one code,
+- DSH standard scenarios: `sfoa_identity_route.can_manage_dsh_scenarios` is the whole **write**
+  grant — a platform user's authority to publish/edit/delete DSH plugin standard scenarios is a
+  column on the same row that already decides their Salesforce identity, never a second table. The
+  plugin surface `/api/dsh/**` (served by the Admin API process) resolves an actor from four carriers
+  in order: a Buntu token via the runtime's own validator, a USER_BOUND credential by digest, the
+  Admin session cookie, or — only under `internal_bearer` *and* with the shared `MCP_CLIENT_TOKEN`
+  presented — a platform identity header. An unsigned header is never an identity, which is what
+  keeps the last carrier from becoming a bypass. Reads never fail on identity: they answer the
+  `PUBLISHED` catalogue with `auth.authenticated: false`. Writes fail with one code,
   `403 DSH_SCENARIO_PERMISSION_DENIED`. The server owns `version`/`revision` end to end: every edit,
   status change or attachment change increments `revision` and the `version` patch segment, while
   `DELETE` writes a `DELETED` tombstone (revision +1, version unchanged) and releases the attachment
@@ -68,6 +68,27 @@ authorizes/blocks DML. UPDATE has no hypothetical Edit Dynamic Forms resolver.
   the same value in both places; the column is `ai_ci`, so the exact filter is case-insensitive
   without a `LOWER()` that would drop the index. See
   `docs/sfoa/DSH_STANDARD_SCENARIOS_API.md`.
+- DSH-02 visibility scope: three registers answer three different questions and must not merge.
+  `sfoa_platform_user` ("who is this person, which **business unit**, may they use the platform") is
+  the superset and has a row for **everyone**, including people with no Salesforce account;
+  `sfoa_identity_route` stays the optional CRM binding; `sfoa_business_unit` is master data whose
+  `business_unit_api` is the immutable matching key and whose `label` is a renameable display name.
+  Authentication and write authorization now come from different places:
+  `authenticated = route.enabled OR profile.enabled`, while `canManageStandardScenario = route.enabled
+  AND can_manage_dsh_scenarios` — so a non-CRM user is a legitimate reader and never a writer, and
+  nothing about MCP account routing or Tool availability changed (the MCP runtime reads no scenario at
+  all). Visibility is a per-request union: `scopeMode = 'ALL'` (default; migration 021 sets every
+  existing row to it) or `RESTRICTED` with the caller's `business_unit_api` in
+  `crm_dsh_scenario_business_units` or their `platform_user_id` in `crm_dsh_scenario_users`. There is
+  no deny list, comparison is case-sensitive, `RESTRICTED` with no grants is refused
+  (`400 MCP_CONTROL_PLANE_CONFIGURATION_INVALID`) rather than stored, and `allowedPlatformUserIds` is
+  stripped from the payload of any caller without the management capability. The list filter is a
+  single SQL statement with `EXISTS` subqueries plus two batched grant queries, never per-row N+1.
+  Revoking visibility only removes the scenario from the caller's list; it is deliberately **not**
+  added to `deletedScenarioIds`, so a mistyped business unit cannot destroy a plugin's local copies.
+  The Console gains `platform-users` and `business-units` modules, and `standard-scenarios` holds
+  read-only grants on `GET /business-units` / `GET /platform-users` for its scope editor. See ADR-0037
+  and `docs/sfoa/DSH_STANDARD_SCENARIOS_API.md` §1.4 / §5.7 / §9.
 
 ## Upstream-first decision order
 

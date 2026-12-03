@@ -2,6 +2,8 @@ import type {
   AdminAuditsResponse,
   AdminAuditQuery,
   AdminAuditTraceDto,
+  AdminBusinessUnitsResponse,
+  AdminPlatformUsersResponse,
   AdminDiagnosticConfigUpdateInput,
   AdminDmlPoliciesResponse,
   AdminDmlPolicyCreateInput,
@@ -21,16 +23,20 @@ import type {
   AdminToolsResponse,
   AuditRecord,
   AuditPayloadEvidenceRecord,
+  BusinessUnitRecord,
   DashboardDto,
   DiagnosticConfigRecord,
   DshAttachmentMutationResponse,
   DshDeletedScenarioResponse,
   DshScenarioListResponse,
   DshScenarioResponse,
+  DshScenarioScopeMode,
   DiagnosticPageDto,
   DiagnosticVerificationDto,
   DmlPolicyRecord,
   ManagedDmlFieldRuleRecord,
+  PlatformUserRecord,
+  PlatformUserSource,
   RouteVerificationDto,
   RuntimeSettingKey,
   RuntimeSettingRecord,
@@ -66,6 +72,8 @@ export type DshScenarioWriteBody = Readonly<{
   description: string;
   /** DSH-01.1. Required in the Console form, optional on the wire (older plugins omit it). */
   businessSystem?: string;
+  /** DSH-02. Omitted on create means `ALL` (visible to everyone, the pre-DSH-02 behaviour). */
+  scope?: DshScenarioScopeBody;
   scenarioPayload: unknown;
   status?: 'PUBLISHED' | 'ARCHIVED';
 }>;
@@ -75,8 +83,48 @@ export type DshScenarioPatchBody = Readonly<{
   category?: string;
   description?: string;
   businessSystem?: string;
+  /** Omitted keeps the stored scope; `ALL` widens and clears both grant lists. */
+  scope?: DshScenarioScopeBody;
   scenarioPayload?: unknown;
   status?: 'PUBLISHED' | 'ARCHIVED';
+}>;
+
+/** `RESTRICTED` with both lists empty is rejected by the server: it would hide the scenario from everyone. */
+export type DshScenarioScopeBody = Readonly<{
+  scopeMode: DshScenarioScopeMode;
+  businessUnitApis?: readonly string[];
+  allowedPlatformUserIds?: readonly string[];
+}>;
+
+export type BusinessUnitWriteBody = Readonly<{
+  /** Create only: immutable afterwards because stored grants compare against it. */
+  businessUnitApi?: string;
+  label: string;
+  enabled: boolean;
+  remark?: string | null;
+}>;
+
+export type PlatformUserWriteBody = Readonly<{
+  platformUserId?: string;
+  userName: string;
+  businessUnitApi: string | null;
+  enabled: boolean;
+  remark?: string | null;
+}>;
+
+export type PlatformUserQuery = Readonly<{
+  keyword?: string;
+  businessUnitApi?: string;
+  includeDisabled?: boolean;
+  limit?: number;
+  offset?: number;
+}>;
+
+export type PlatformUserImportResult = Readonly<{
+  created: number;
+  updated: number;
+  skipped: number;
+  errors: readonly Readonly<{ line: number; message: string }>[];
 }>;
 
 export type DshAttachmentBody = Readonly<{
@@ -131,6 +179,53 @@ export const adminApi = Object.freeze({
   batchVerifyRoutes: (ids: readonly string[]) => request<AdminIdentityRouteBatchVerifyResponse>(
     '/routes/batch-verify',
     { method: 'POST', body: { ids } },
+  ),
+  /**
+   * DSH-02 business units.
+   *
+   * The list is unpaginated on purpose: it is a vocabulary a form selects from, so a unit behind a
+   * "next page" would be unreachable from the scope editor. `includeDisabled` is explicit because
+   * a disabled unit must still be shown on the page that re-enables it, but must not be offered as
+   * a new grant.
+   */
+  businessUnits: (includeDisabled = true) => request<AdminBusinessUnitsResponse>(
+    `/business-units?includeDisabled=${includeDisabled ? 'true' : 'false'}`,
+  ),
+  createBusinessUnit: (input: BusinessUnitWriteBody) => request<BusinessUnitRecord>(
+    '/business-units',
+    { method: 'POST', body: input },
+  ),
+  updateBusinessUnit: (businessUnitApi: string, input: BusinessUnitWriteBody & Readonly<{ rowVersion: string }>) =>
+    request<BusinessUnitRecord>(`/business-units/${encodeURIComponent(businessUnitApi)}`, { method: 'PUT', body: input }),
+  deleteBusinessUnit: (businessUnitApi: string, rowVersion: string) =>
+    request<Readonly<{ status: 'DELETED'; businessUnitApi: string }>>(
+      `/business-units/${encodeURIComponent(businessUnitApi)}`,
+      { method: 'DELETE', body: { rowVersion } },
+    ),
+  /** DSH-02 platform users: everyone who may use the platform, with or without a CRM account. */
+  platformUsers: (query: PlatformUserQuery = {}) => {
+    const search = new URLSearchParams({
+      limit: String(query.limit ?? 25),
+      offset: String(query.offset ?? 0),
+      includeDisabled: query.includeDisabled ? 'true' : 'false',
+    });
+    if (query.keyword) search.set('keyword', query.keyword);
+    if (query.businessUnitApi) search.set('businessUnitApi', query.businessUnitApi);
+    return request<AdminPlatformUsersResponse>(`/platform-users?${search.toString()}`);
+  },
+  createPlatformUser: (input: PlatformUserWriteBody & Readonly<{ source?: PlatformUserSource }>) =>
+    request<PlatformUserRecord>('/platform-users', { method: 'POST', body: input }),
+  updatePlatformUser: (platformUserId: string, input: PlatformUserWriteBody & Readonly<{ rowVersion: string }>) =>
+    request<PlatformUserRecord>(`/platform-users/${encodeURIComponent(platformUserId)}`, { method: 'PUT', body: input }),
+  deletePlatformUser: (platformUserId: string, rowVersion: string) =>
+    request<Readonly<{ status: 'DELETED'; platformUserId: string }>>(
+      `/platform-users/${encodeURIComponent(platformUserId)}`,
+      { method: 'DELETE', body: { rowVersion } },
+    ),
+  /** Bulk registration from a pasted spreadsheet block: `platformUserId,userName,businessUnitApi`. */
+  importPlatformUsers: (csv: string) => request<PlatformUserImportResult>(
+    '/platform-users/import',
+    { method: 'POST', body: { csv } },
   ),
   tools: () => request<AdminToolsResponse>('/tools'),
   updateTool: (toolName: string, input: AdminToolControlUpdateInput) => request<ToolControlRecord>(

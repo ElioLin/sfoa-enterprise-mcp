@@ -16,6 +16,8 @@ import {
   type AuditRecord,
   type AuditEventRecord,
   type AuditPayloadEvidenceSummaryRecord,
+  type BusinessUnitRecord,
+  type PlatformUserRecord,
   type SalesforceApiCallRecord,
   type DiagnosticConfigRecord,
   type DmlPolicyRecord,
@@ -25,23 +27,31 @@ import {
   type TotalPage,
   type RuntimeSettingRecord,
 } from './contracts.js';
+import { dshBusinessUnitApiSchema } from './dsh-scenario-contracts.js';
 
 export const ADMIN_API_PREFIX = '/admin/api';
 export const ADMIN_CSRF_HEADER = 'x-sfoa-csrf-token';
 
 /**
- * ADR-0034: the nine Console modules. Each module id is the Admin Web route without its
+ * ADR-0034: the Console modules. Each module id is the Admin Web route without its
  * leading slash, so the navigation order and the module list need no separate mapping table.
  * `SFOA_ADMIN_ADDITIONAL_ACCOUNTS_JSON` grants an explicit subset of these ids; the bootstrap
- * Admin account from `SFOA_ADMIN_USERNAME` always holds all nine. This list is a contract:
+ * Admin account from `SFOA_ADMIN_USERNAME` always holds all of them. This list is a contract:
  * adding a module here without adding its path set in the Admin API fails closed (403), and
  * the Admin Web renders only navigation entries whose id the session actually carries.
  */
 export const ADMIN_MODULE_IDS = [
   'dashboard',
   'identity-routes',
-  // DSH-01: the DSH standard-scenario catalogue. It sits next to the identity routes because the
-  // capability that governs it is granted on a route, not on the scenario.
+  // DSH-02: the two registers scenario visibility is resolved from. They are separate modules on
+  // purpose — a business unit is master data, a platform user is a person — and neither is part of
+  // the identity route, which only ever answers "which Salesforce account does this person run as".
+  // They sit next to the route page because together the three answer "who can use this platform":
+  // the route adds a CRM binding, the profile answers for people who have none.
+  'platform-users',
+  'business-units',
+  // DSH-01: the DSH standard-scenario catalogue. It comes after the registers because every scope
+  // decision on that page selects from them.
   'standard-scenarios',
   'tool-governance',
   'dml-policies',
@@ -114,6 +124,80 @@ export const adminIdentityRouteBatchVerifySchema = z.object({
 
 export const adminSoftDisableSchema = z.object({
   rowVersion: rowVersionSchema,
+}).strict();
+
+/**
+ * DSH-02 business units.
+ *
+ * `businessUnitApi` is absent from the update contract on purpose: it is the matching key, and an
+ * operator who changes it would silently revoke every scenario granted under the old code. Renaming
+ * is a `label` change.
+ */
+export const adminBusinessUnitCreateSchema = z.object({
+  businessUnitApi: dshBusinessUnitApiSchema,
+  label: z.string().trim().min(1).max(128),
+  enabled: z.boolean(),
+  remark: optionalRemarkSchema,
+}).strict();
+
+export const adminBusinessUnitUpdateSchema = z.object({
+  label: z.string().trim().min(1).max(128),
+  enabled: z.boolean(),
+  remark: optionalRemarkSchema,
+  rowVersion: rowVersionSchema,
+}).strict();
+
+export const adminBusinessUnitListQuerySchema = z.object({
+  includeDisabled: z.enum(['true', 'false']).default('true').transform((value) => value === 'true'),
+}).strict();
+
+/**
+ * DSH-02 platform users.
+ *
+ * `platformUserId` is the same external identifier the identity route uses, so a person is one row
+ * in each register rather than two rows in one. It is immutable after creation for the same reason
+ * as the business-unit code: it is what every stored grant compares against.
+ */
+const optionalBusinessUnitApiSchema = z.preprocess(
+  (value) => (typeof value === 'string' && value.trim() === '' ? null : value),
+  z.string().trim().max(64).regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/u).nullable().optional(),
+).transform((value) => value ?? null);
+
+export const adminPlatformUserCreateSchema = z.object({
+  platformUserId: platformUserIdSchema,
+  userName: userNameSchema,
+  businessUnitApi: optionalBusinessUnitApiSchema,
+  enabled: z.boolean(),
+  remark: optionalRemarkSchema,
+}).strict();
+
+export const adminPlatformUserUpdateSchema = z.object({
+  userName: userNameSchema,
+  businessUnitApi: optionalBusinessUnitApiSchema,
+  enabled: z.boolean(),
+  remark: optionalRemarkSchema,
+  rowVersion: rowVersionSchema,
+}).strict();
+
+export const adminPlatformUserListQuerySchema = z.object({
+  keyword: z.string().trim().max(320).optional().transform((value) => value || undefined),
+  businessUnitApi: z.string().trim().max(64).optional().transform((value) => value || undefined),
+  includeDisabled: z.enum(['true', 'false']).default('false').transform((value) => value === 'true'),
+  limit: z.coerce.number().int().min(1).max(100).default(25),
+  offset: z.coerce.number().int().min(0).max(1_000_000).default(0),
+}).strict();
+
+export const ADMIN_PLATFORM_USER_BATCH_MAX = 500;
+
+/**
+ * Bulk import: one row per person, `platformUserId,userName,businessUnitApi`.
+ *
+ * Parsed as text rather than as a JSON array of objects because the Console page accepts a pasted
+ * spreadsheet block, which is what operators actually have. A blank business-unit column is allowed
+ * — "registered but not yet classified" is a real and expected state.
+ */
+export const adminPlatformUserImportSchema = z.object({
+  csv: z.string().min(1).max(100_000),
 }).strict();
 
 export const adminIdentityCredentialRegenerateSchema = z.object({
@@ -499,6 +583,15 @@ export type SystemStatusDto = Readonly<{
 }>;
 
 export type AdminRoutesResponse = TotalPage<AdminIdentityRouteDto>;
+/**
+ * DSH-02 registers.
+ *
+ * Business units are an unpaginated vocabulary: an operator picks from the whole list, and a
+ * paginated dropdown would hide units behind a "next page" the form cannot reach. Platform users
+ * are paginated because the registry grows to everyone.
+ */
+export type AdminBusinessUnitsResponse = Readonly<{ items: readonly BusinessUnitRecord[] }>;
+export type AdminPlatformUsersResponse = TotalPage<PlatformUserRecord>;
 export type AdminToolsResponse = Readonly<{
   items: readonly AdminToolRecordDto[];
   controlsTruncated: boolean;

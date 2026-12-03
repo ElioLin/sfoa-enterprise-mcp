@@ -1,10 +1,12 @@
 import {
   ApiOutlined,
+  ApartmentOutlined,
   AppstoreOutlined,
   AuditOutlined,
   DashboardOutlined,
   DatabaseOutlined,
   ExperimentOutlined,
+  IdcardOutlined,
   LogoutOutlined,
   MenuFoldOutlined,
   MenuUnfoldOutlined,
@@ -34,6 +36,8 @@ const { Header, Sider, Content } = Layout;
 export const ADMIN_NAVIGATION = [
   { key: '/dashboard', icon: <DashboardOutlined />, label: '运行概览' },
   { key: '/identity-routes', icon: <TeamOutlined />, label: '用户身份路由' },
+  { key: '/platform-users', icon: <IdcardOutlined />, label: '用户与事业体' },
+  { key: '/business-units', icon: <ApartmentOutlined />, label: '事业体管理' },
   { key: '/standard-scenarios', icon: <AppstoreOutlined />, label: '标准场景管理' },
   { key: '/tool-governance', icon: <ToolOutlined />, label: '工具治理' },
   { key: '/dml-policies', icon: <SafetyCertificateOutlined />, label: 'DML 操作策略' },

@@ -4,18 +4,26 @@ import {
   dshScenarioDownloadPath,
   type DshScenarioAttachmentMeta,
   type DshScenarioFileContentRecord,
+  type DshScenarioScopeMode,
   type DshScenarioStatus,
   type DshStandardScenarioRecord,
 } from './contracts.js';
 import {
   DSH_BUSINESS_SYSTEM_MAX_LENGTH,
   DSH_SCENARIO_DEFAULT_BUSINESS_SYSTEM,
+  DSH_SCENARIO_SCOPE_UNIT_LIMIT,
+  DSH_SCENARIO_SCOPE_USER_LIMIT,
   dshBusinessSystemSchema,
   readDshBusinessSystem,
   readDshPayloadBusinessSystem,
 } from './dsh-scenario-contracts.js';
 import { ControlPlaneError } from './errors.js';
-import type { AuditRepository, DshScenarioRepository } from './repositories.js';
+import type {
+  AuditRepository,
+  ControlPlaneRepositories,
+  DshScenarioScopeInput,
+  DshScenarioVisibilityFilter,
+} from './repositories.js';
 import type { TransactionalControlPlaneStore } from './store.js';
 
 /**
@@ -59,6 +67,99 @@ export type DshScenarioActor = Readonly<{
   adminUsername: string | null;
 }>;
 
+/**
+ * A visibility scope as the caller expresses it (DSH-02).
+ *
+ * Every field is optional and means "keep what is already there" when omitted, which is what makes
+ * a 1.16.1 plugin's `PUT` safe: it has no scope field at all, so an operator's restriction survives
+ * an unrelated edit. `ALL` explicitly clears both grant lists.
+ */
+export type DshScenarioScopeRequest = Readonly<{
+  scopeMode?: DshScenarioScopeMode;
+  businessUnitApis?: readonly string[];
+  allowedPlatformUserIds?: readonly string[];
+}>;
+
+const ALL_SCOPE: DshScenarioScopeInput = Object.freeze({
+  scopeMode: 'ALL',
+  businessUnitApis: Object.freeze([]),
+  allowedPlatformUserIds: Object.freeze([]),
+});
+
+export function allDshScenarioScope(): DshScenarioScopeInput {
+  return ALL_SCOPE;
+}
+
+/**
+ * The visibility rule, as one pure function so the list query, the attachment download and the
+ * Admin Console all answer the same question the same way.
+ *
+ * `ALL` short-circuits. Otherwise the caller matches if their business unit is granted or their
+ * platform user id is on the allow-list — a union, never a subtraction: there is no deny-list, so a
+ * caller who matches nothing simply does not see the scenario.
+ */
+export function isDshScenarioVisibleTo(
+  scenario: Pick<DshStandardScenarioRecord, 'scopeMode' | 'businessUnitApis' | 'allowedPlatformUserIds'>,
+  viewer: Readonly<{ businessUnitApi: string | null; platformUserId: string | null }>,
+): boolean {
+  if (scenario.scopeMode === 'ALL') return true;
+  if (viewer.businessUnitApi !== null && scenario.businessUnitApis.includes(viewer.businessUnitApi)) return true;
+  if (viewer.platformUserId === null) return false;
+  return scenario.allowedPlatformUserIds.includes(viewer.platformUserId);
+}
+
+/** A business unit as the plugin's "which unit is this scenario for" picker needs it. */
+export type DshBusinessUnitOption = Readonly<{ api: string; label: string }>;
+
+/**
+ * Resolves a request scope against the scope already stored.
+ *
+ * Omitting the whole block keeps the current scope. Omitting one list while naming the other keeps
+ * the stored list, so a caller can add one person without having to echo the business units back.
+ * `ALL` discards both lists rather than storing them invisibly: a grant nobody can see is a grant
+ * nobody remembers approving.
+ */
+export function normalizeDshScenarioScope(
+  request: DshScenarioScopeRequest | undefined,
+  current: DshScenarioScopeInput = ALL_SCOPE,
+): DshScenarioScopeInput {
+  if (request === undefined) return current;
+  const scopeMode = request.scopeMode ?? current.scopeMode;
+  if (scopeMode === 'ALL') return ALL_SCOPE;
+  const businessUnitApis = normalizeScopeList(
+    request.businessUnitApis ?? current.businessUnitApis,
+    DSH_SCENARIO_SCOPE_UNIT_LIMIT,
+    'businessUnitApis',
+  );
+  const allowedPlatformUserIds = normalizeScopeList(
+    request.allowedPlatformUserIds ?? current.allowedPlatformUserIds,
+    DSH_SCENARIO_SCOPE_USER_LIMIT,
+    'allowedPlatformUserIds',
+  );
+  if (businessUnitApis.length === 0 && allowedPlatformUserIds.length === 0) {
+    throw new ControlPlaneError(
+      'MCP_CONTROL_PLANE_CONFIGURATION_INVALID',
+      'A RESTRICTED scenario must grant at least one business unit or one platform user.',
+    );
+  }
+  return Object.freeze({
+    scopeMode: 'RESTRICTED' as const,
+    businessUnitApis,
+    allowedPlatformUserIds,
+  });
+}
+
+function normalizeScopeList(values: readonly string[], limit: number, field: string): readonly string[] {
+  const unique = [...new Set(values.map((value) => value.trim()).filter((value) => value.length > 0))];
+  if (unique.length > limit) {
+    throw new ControlPlaneError(
+      'MCP_CONTROL_PLANE_CONFIGURATION_INVALID',
+      `${field} accepts at most ${limit} entries.`,
+    );
+  }
+  return Object.freeze(unique.sort());
+}
+
 export type DshScenarioCreateRequest = Readonly<{
   scenarioId: string;
   title: string;
@@ -66,6 +167,8 @@ export type DshScenarioCreateRequest = Readonly<{
   description: string;
   /** Optional: a 1.7.0 plugin has no such field and a 1.8.0 plugin only sends it in the payload. */
   businessSystem?: string;
+  /** Optional: absent means the company-wide default, exactly as before DSH-02. */
+  scope?: DshScenarioScopeRequest;
   scenarioPayload: unknown;
   status?: Extract<DshScenarioStatus, 'PUBLISHED' | 'ARCHIVED'>;
 }>;
@@ -76,6 +179,8 @@ export type DshScenarioUpdateRequest = Readonly<{
   description?: string;
   /** Omitted means "keep the current one", never "reset to CRM". */
   businessSystem?: string;
+  /** Omitted means "keep the current scope", never "reset to ALL". */
+  scope?: DshScenarioScopeRequest;
   scenarioPayload?: unknown;
   status?: Extract<DshScenarioStatus, 'PUBLISHED' | 'ARCHIVED'>;
 }>;
@@ -85,6 +190,11 @@ export type DshScenarioListOptions = Readonly<{
   includeDeleted: boolean;
   /** Exact, case-insensitive business-system filter; absent means "every business system". */
   businessSystem?: string;
+  /**
+   * DSH-02 scope filter. Absent means "do not filter", which is the Admin Console and the
+   * capability-holder path; the plugin path always supplies it.
+   */
+  visibility?: DshScenarioVisibilityFilter;
 }>;
 
 export type DshScenarioListResult = Readonly<{
@@ -218,7 +328,11 @@ export class DshScenarioService {
       ? undefined
       : this.normalizeBusinessSystemFilter(options.businessSystem);
     const [scenarios, deletedScenarioIds] = await Promise.all([
-      this.store.repositories.dshScenarios.listVisible(options.includeArchived, businessSystem),
+      this.store.repositories.dshScenarios.listVisible(
+        options.includeArchived,
+        businessSystem,
+        options.visibility,
+      ),
       options.includeDeleted
         ? this.store.repositories.dshScenarios.listDeletedIds()
         : Promise.resolve<readonly string[]>([]),
@@ -234,6 +348,21 @@ export class DshScenarioService {
   }
 
   /**
+   * Enabled business units, for the plugin's "restrict this standard scenario to" picker.
+   *
+   * Served from the Control Plane rather than baked into the plugin so an operator can add a
+   * business unit without shipping a new plugin build. Disabled units are omitted: they must not be
+   * offered for a new grant, while grants that already exist keep working.
+   */
+  public async listBusinessUnits(): Promise<readonly DshBusinessUnitOption[]> {
+    const units = await this.store.repositories.businessUnits.list(false);
+    return Object.freeze(units.map((unit) => Object.freeze({
+      api: unit.businessUnitApi,
+      label: unit.label,
+    })));
+  }
+
+  /**
    * `POST /api/dsh/scenarios`. A first write creates `1.0.0` / revision 1; a second write for an
    * existing `scenarioId` delegates to the edit path, so a retried create can never rewind a
    * scenario that already advanced.
@@ -243,7 +372,7 @@ export class DshScenarioService {
     return this.store.transaction(async (repositories) => {
       const existing = await repositories.dshScenarios.getByIdForUpdate(input.scenarioId);
       if (existing) {
-        const updated = await this.applyEdit(repositories.dshScenarios, existing, {
+        const updated = await this.applyEdit(repositories, existing, {
           title: input.title,
           category: input.category,
           description: input.description,
@@ -252,6 +381,9 @@ export class DshScenarioService {
           // field, and silently moving the row out of its workspace would be worse than a stale
           // form value (the Console form always sends it, so an operator edit still wins).
           ...(input.businessSystem === undefined ? {} : { businessSystem: input.businessSystem }),
+          // The same rule for scope: a client that has never heard of it must not widen a
+          // restricted scenario back to company-wide on every re-publish.
+          ...(input.scope === undefined ? {} : { scope: input.scope }),
           scenarioPayload: input.scenarioPayload,
           status: input.status,
         }, ownerUid);
@@ -262,12 +394,16 @@ export class DshScenarioService {
       }
       // A new row has nothing to fall back to, so this is where the documented `CRM` default lives.
       const businessSystem = resolveDshBusinessSystem(input.businessSystem, input.scenarioPayload);
+      const scope = normalizeDshScenarioScope(input.scope);
+      await this.assertScopeBusinessUnits(repositories, scope);
       const created = await repositories.dshScenarios.insert({
         scenarioId: input.scenarioId,
         title: input.title,
         category: input.category ?? DSH_SCENARIO_DEFAULT_CATEGORY,
         description: input.description,
         businessSystem,
+        // A brand-new row defaults to company-wide; `ALL` is the documented pre-DSH-02 behaviour.
+        scope,
         version: '1.0.0',
         revision: 1,
         scenarioPayload: normalizeDshScenarioPayload(input.scenarioPayload, businessSystem),
@@ -301,11 +437,12 @@ export class DshScenarioService {
       if (!current || current.status === 'DELETED') {
         throw new ControlPlaneError('MCP_CONTROL_PLANE_NOT_FOUND', 'Standard scenario was not found.');
       }
-      const updated = await this.applyEdit(repositories.dshScenarios, current, {
+      const updated = await this.applyEdit(repositories, current, {
         ...(input.title === undefined ? {} : { title: input.title }),
         ...(input.category === undefined ? {} : { category: input.category }),
         ...(input.description === undefined ? {} : { description: input.description }),
         ...(input.businessSystem === undefined ? {} : { businessSystem: input.businessSystem }),
+        ...(input.scope === undefined ? {} : { scope: input.scope }),
         ...(input.scenarioPayload === undefined ? {} : { scenarioPayload: input.scenarioPayload }),
         ...(input.status === undefined ? {} : { status: input.status }),
       }, ownerUid);
@@ -339,6 +476,13 @@ export class DshScenarioService {
         category: current.category,
         description: current.description,
         businessSystem: current.businessSystem,
+        // The tombstone keeps its grants: the row still exists (that is what tells the plugin to
+        // uninstall), and re-publishing it should not have to rediscover who was allowed to see it.
+        scope: {
+          scopeMode: current.scopeMode,
+          businessUnitApis: current.businessUnitApis,
+          allowedPlatformUserIds: current.allowedPlatformUserIds,
+        },
         version: current.version,
         revision: current.revision + 1,
         scenarioPayload: stampDshPayloadBusinessSystem(current.scenarioPayload, current.businessSystem),
@@ -409,6 +553,12 @@ export class DshScenarioService {
         category: current.category,
         description: current.description,
         businessSystem: current.businessSystem,
+        // Attachment churn is not a scope decision: carry the stored grants through untouched.
+        scope: {
+          scopeMode: current.scopeMode,
+          businessUnitApis: current.businessUnitApis,
+          allowedPlatformUserIds: current.allowedPlatformUserIds,
+        },
         version: nextDshScenarioVersion(current.version),
         revision: current.revision + 1,
         scenarioPayload: stampDshPayloadBusinessSystem(current.scenarioPayload, current.businessSystem),
@@ -445,6 +595,12 @@ export class DshScenarioService {
         category: current.category,
         description: current.description,
         businessSystem: current.businessSystem,
+        // Attachment churn is not a scope decision: carry the stored grants through untouched.
+        scope: {
+          scopeMode: current.scopeMode,
+          businessUnitApis: current.businessUnitApis,
+          allowedPlatformUserIds: current.allowedPlatformUserIds,
+        },
         version: nextDshScenarioVersion(current.version),
         revision: current.revision + 1,
         scenarioPayload: stampDshPayloadBusinessSystem(current.scenarioPayload, current.businessSystem),
@@ -475,30 +631,38 @@ export class DshScenarioService {
   }
 
   private async applyEdit(
-    repository: DshScenarioRepository,
+    repositories: ControlPlaneRepositories,
     current: DshStandardScenarioRecord,
     changes: Readonly<{
       title?: string;
       category?: string;
       description?: string;
       businessSystem?: string;
+      scope?: DshScenarioScopeRequest;
       scenarioPayload?: unknown;
       status?: Extract<DshScenarioStatus, 'PUBLISHED' | 'ARCHIVED'>;
     }>,
     ownerUid: string,
   ): Promise<DshStandardScenarioRecord> {
     const businessSystem = this.resolveEditedBusinessSystem(current, changes);
+    const scope = normalizeDshScenarioScope(changes.scope, {
+      scopeMode: current.scopeMode,
+      businessUnitApis: current.businessUnitApis,
+      allowedPlatformUserIds: current.allowedPlatformUserIds,
+    });
+    await this.assertScopeBusinessUnits(repositories, scope);
     // A payload the caller did not touch is not re-normalized: only its business-system copy is
     // restamped, so a document written by another build is not silently reshaped by an unrelated
     // edit (a title change must not rewrite the plugin's configuration).
     const scenarioPayload = changes.scenarioPayload === undefined
       ? stampDshPayloadBusinessSystem(current.scenarioPayload, businessSystem)
       : normalizeDshScenarioPayload(changes.scenarioPayload, businessSystem);
-    return repository.update(current.scenarioId, {
+    return repositories.dshScenarios.update(current.scenarioId, {
       title: changes.title ?? current.title,
       category: changes.category ?? current.category,
       description: changes.description ?? current.description,
       businessSystem,
+      scope,
       version: nextDshScenarioVersion(current.version),
       revision: current.revision + 1,
       scenarioPayload,
@@ -507,6 +671,29 @@ export class DshScenarioService {
       status: current.status === 'DELETED' ? 'PUBLISHED' : changes.status ?? current.status,
       updatedByPlatformUid: ownerUid,
     });
+  }
+
+  /**
+   * Rejects a grant that names a business unit which does not exist.
+   *
+   * The alternative is a stored grant that can never match anybody, which looks configured in the
+   * Console and silently grants nothing. The check is a single `IN` query, and it only runs when
+   * the scope actually grants units — an `ALL` scenario touches no reference data at all.
+   */
+  private async assertScopeBusinessUnits(
+    repositories: ControlPlaneRepositories,
+    scope: DshScenarioScopeInput,
+  ): Promise<void> {
+    if (scope.scopeMode !== 'RESTRICTED' || scope.businessUnitApis.length === 0) return;
+    const existing = await repositories.businessUnits.findExistingApis(scope.businessUnitApis);
+    const known = new Set(existing);
+    const missing = scope.businessUnitApis.filter((api) => !known.has(api));
+    if (missing.length > 0) {
+      throw new ControlPlaneError(
+        'MCP_CONTROL_PLANE_CONFIGURATION_INVALID',
+        `Unknown business unit(s): ${missing.join(', ')}. Create them in the Admin Console first.`,
+      );
+    }
   }
 
   /**
@@ -572,6 +759,13 @@ async function appendDshAudit(
         status: scenario.status,
         version: scenario.version,
         revision: scenario.revision,
+        // DSH-02: a visibility change is a governance event, so the audit answers "who could see
+        // this afterwards". The grant lists are summarized, not copied: business-unit codes are not
+        // personal data, but naming the allow-listed individuals would scatter an org chart into the
+        // audit table, so only the count is recorded.
+        scopeMode: scenario.scopeMode,
+        businessUnitApis: scenario.businessUnitApis,
+        allowedPlatformUserCount: scenario.allowedPlatformUserIds.length,
         ...summary,
       },
     });

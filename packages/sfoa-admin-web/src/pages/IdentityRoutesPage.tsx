@@ -26,6 +26,7 @@ import {
   Modal,
   Pagination,
   Popconfirm,
+  Select,
   Space,
   Switch,
   Table,
@@ -37,6 +38,7 @@ import { useEffect, useState } from 'react';
 import type {
   AdminIdentityCredentialResponse,
   AdminIdentityRouteDto,
+  PlatformUserRecord,
   RouteVerificationDto,
   RuntimeSettingRecord,
 } from '@sfoa/control-plane';
@@ -448,7 +450,23 @@ export default function IdentityRoutesPage() {
           }
         }}>
           {editing === 'create' ? (
-            <Alert className="route-form-notice" type="info" showIcon title="保存后系统会自动为该平台用户生成专属 MCP 接入 Token；关闭接入配置抽屉后会自动验证该路由与 Salesforce 的连通性。" />
+            <>
+              <Alert className="route-form-notice" type="info" showIcon title="保存后系统会自动为该平台用户生成专属 MCP 接入 Token；关闭接入配置抽屉后会自动验证该路由与 Salesforce 的连通性。" />
+              {/* DSH-02: the person must already exist in the platform-user register, so picking from
+                  it is the default path. It only fills the two identity fields — creating a route
+                  must never mint a profile as a side effect. */}
+              <Form.Item
+                label="从平台用户档案选择"
+                extra="仅带出「用户名称」与「平台用户编号」，不会创建档案。没有档案时请先在「用户与事业体」建档。"
+              >
+                <PlatformUserSelect
+                  onPick={(user) => form.setFieldsValue({
+                    platformUserId: user.platformUserId,
+                    userName: user.userName,
+                  })}
+                />
+              </Form.Item>
+            </>
           ) : null}
           <Form.Item
             name="userName"
@@ -540,6 +558,49 @@ export default function IdentityRoutesPage() {
         onClose={() => setBatchOpen(false)}
       />
     </PageFrame>
+  );
+}
+
+/**
+ * DSH-02: searches the platform-user register so an operator binds a route to a person who already
+ * exists instead of retyping two identifiers that must match exactly. The register is the source of
+ * truth for "who is this"; this route row only adds "which Salesforce account do they run as".
+ */
+function PlatformUserSelect({ onPick }: Readonly<{ onPick(user: PlatformUserRecord): void }>) {
+  const [keyword, setKeyword] = useState('');
+  const [debounced, setDebounced] = useState('');
+  const [picked, setPicked] = useState<string>();
+  useEffect(() => {
+    const timer = setTimeout(() => setDebounced(keyword.trim()), 300);
+    return () => clearTimeout(timer);
+  }, [keyword]);
+  const query = useQuery({
+    queryKey: ['platform-users', 'route-picker', debounced],
+    queryFn: () => adminApi.platformUsers({ limit: 50, offset: 0, ...(debounced ? { keyword: debounced } : {}) }),
+  });
+  const users = query.data?.items ?? [];
+  return (
+    <Select<string>
+      allowClear
+      showSearch
+      filterOption={false}
+      value={picked}
+      loading={query.isFetching}
+      placeholder="搜索用户名称或平台用户编号"
+      notFoundContent={query.isFetching ? '搜索中…' : '没有匹配的档案，请先在「用户与事业体」建档'}
+      onSearch={setKeyword}
+      options={users.map((user) => ({
+        value: user.platformUserId,
+        label: user.businessUnitApi
+          ? `${user.userName}（${user.platformUserId}）· ${user.businessUnitApi}`
+          : `${user.userName}（${user.platformUserId}）`,
+      }))}
+      onChange={(value: string | undefined) => {
+        setPicked(value);
+        const user = users.find((entry) => entry.platformUserId === value);
+        if (user) onPick(user);
+      }}
+    />
   );
 }
 

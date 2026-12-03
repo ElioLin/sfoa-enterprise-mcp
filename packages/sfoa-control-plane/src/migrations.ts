@@ -262,13 +262,22 @@ const REQUIRED_COLUMNS: Readonly<Record<string, readonly string[]>> = Object.fre
     'byte_size', 'content_sha256', 'staged_path', 'state', 'failure_code', 'created_at', 'expires_at', 'consumed_at',
   ]),
   crm_dsh_standard_scenarios: Object.freeze([
-    'scenario_id', 'title', 'category', 'business_system', 'description', 'version', 'revision',
+    'scenario_id', 'title', 'category', 'business_system', 'scope_mode', 'description', 'version', 'revision',
     'scenario_payload', 'preset_attachments', 'status', 'created_by_platform_uid', 'created_by_crm_user',
     'updated_by_platform_uid', 'created_at', 'updated_at',
   ]),
   crm_dsh_scenario_files: Object.freeze([
     'attachment_id', 'scenario_id', 'file_name', 'mime_type', 'file_size', 'sha256', 'file_content', 'created_at',
   ]),
+  sfoa_business_unit: Object.freeze([
+    'id', 'business_unit_api', 'label', 'enabled', 'remark', 'row_version', 'created_at', 'updated_at',
+  ]),
+  sfoa_platform_user: Object.freeze([
+    'id', 'platform_user_id', 'user_name', 'business_unit_api', 'enabled', 'source', 'remark', 'row_version',
+    'created_at', 'updated_at',
+  ]),
+  crm_dsh_scenario_business_units: Object.freeze(['scenario_id', 'business_unit_api', 'created_at']),
+  crm_dsh_scenario_users: Object.freeze(['scenario_id', 'platform_user_id', 'created_at']),
 });
 
 const REQUIRED_INDEXES: Readonly<Record<string, Readonly<{ tableName: string; columns: readonly string[]; unique: boolean }>>> = Object.freeze({
@@ -328,6 +337,24 @@ const REQUIRED_INDEXES: Readonly<Record<string, Readonly<{ tableName: string; co
   }),
   idx_scenario_id: Object.freeze({
     tableName: 'crm_dsh_scenario_files', columns: Object.freeze(['scenario_id']), unique: false,
+  }),
+  uq_sfoa_business_unit_api: Object.freeze({
+    tableName: 'sfoa_business_unit', columns: Object.freeze(['business_unit_api']), unique: true,
+  }),
+  idx_sfoa_business_unit_enabled: Object.freeze({
+    tableName: 'sfoa_business_unit', columns: Object.freeze(['enabled', 'business_unit_api']), unique: false,
+  }),
+  uq_sfoa_platform_user_id: Object.freeze({
+    tableName: 'sfoa_platform_user', columns: Object.freeze(['platform_user_id']), unique: true,
+  }),
+  idx_sfoa_platform_user_business_unit: Object.freeze({
+    tableName: 'sfoa_platform_user', columns: Object.freeze(['business_unit_api', 'enabled', 'platform_user_id']), unique: false,
+  }),
+  idx_crm_dsh_scenario_bu_unit: Object.freeze({
+    tableName: 'crm_dsh_scenario_business_units', columns: Object.freeze(['business_unit_api', 'scenario_id']), unique: false,
+  }),
+  idx_crm_dsh_scenario_users_user: Object.freeze({
+    tableName: 'crm_dsh_scenario_users', columns: Object.freeze(['platform_user_id', 'scenario_id']), unique: false,
   }),
 });
 
@@ -442,6 +469,19 @@ async function executeMigrationStatement(database: ControlPlaneDatabaseClient, s
       SELECT COUNT(*) AS count
       FROM INFORMATION_SCHEMA.COLUMNS
       WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ${addColumn[1]} AND COLUMN_NAME = ${addColumn[2]}
+    `.execute(database);
+    if (Number(existing.rows[0]?.count ?? 0) > 0) return;
+  }
+
+  // ALTER TABLE ... ADD CONSTRAINT is not idempotent either, and MySQL has no IF NOT EXISTS for
+  // it. Without this check a crash between the DDL and the ledger write would make every later
+  // startup fail on a duplicate constraint name instead of resuming.
+  const addConstraint = /^ALTER\s+TABLE\s+([A-Za-z][A-Za-z0-9_]*)\s+ADD\s+CONSTRAINT\s+([A-Za-z][A-Za-z0-9_]*)/iu.exec(statement);
+  if (addConstraint?.[1] && addConstraint[2]) {
+    const existing = await sql<{ count: string }>`
+      SELECT COUNT(*) AS count
+      FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS
+      WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ${addConstraint[1]} AND CONSTRAINT_NAME = ${addConstraint[2]}
     `.execute(database);
     if (Number(existing.rows[0]?.count ?? 0) > 0) return;
   }

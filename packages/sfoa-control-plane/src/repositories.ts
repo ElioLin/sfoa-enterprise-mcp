@@ -12,12 +12,14 @@ import type {
   AuditResult,
   AuditOutcome,
   AuditedHttpMethod,
+  BusinessUnitRecord,
   DiagnosticConfigRecord,
   DiagnosticVerificationStatus,
   DmlPolicyRecord,
   DshScenarioAttachmentMeta,
   DshScenarioFileContentRecord,
   DshScenarioFileMetaRecord,
+  DshScenarioScopeMode,
   DshScenarioStatus,
   DshStandardScenarioRecord,
   IdentityCredentialRecord,
@@ -25,6 +27,8 @@ import type {
   ManagedDmlFieldRuleRecord,
   ManagedDmlFieldStrategy,
   Page,
+  PlatformUserRecord,
+  PlatformUserSource,
   RuntimeSettingKey,
   RuntimeSettingRecord,
   SalesforceApiCallRecord,
@@ -364,6 +368,37 @@ export interface AuditTraceRepository {
   getPayloadEvidenceById(id: string): Promise<AuditPayloadEvidenceRecord | undefined>;
 }
 
+/**
+ * A scenario's visibility scope as a write unit (DSH-02).
+ *
+ * The three fields always travel together because they are one decision: `ALL` with grants is a
+ * contradictory state the service normalises away before it reaches storage, and a `RESTRICTED`
+ * scope with no grant is unreachable and rejected at the contract layer.
+ */
+export type DshScenarioScopeInput = Readonly<{
+  scopeMode: DshScenarioScopeMode;
+  businessUnitApis: readonly string[];
+  allowedPlatformUserIds: readonly string[];
+}>;
+
+/**
+ * The caller-side facts a list query needs to decide visibility.
+ *
+ * Absent from a `listVisible` call means "do not filter" — that is the Admin Console and the
+ * capability-holder view, and it is why the parameter is optional rather than defaulted: a bug that
+ * forgets to pass it must be visible in code review instead of silently granting everything.
+ */
+export type DshScenarioVisibilityFilter = Readonly<{
+  /** The caller's own business unit; `null` when unregistered or registered but unclassified. */
+  businessUnitApi: string | null;
+  /**
+   * The caller's platform user id, matched only against the explicit allow-list. `null` for an
+   * unauthenticated caller: `{ businessUnitApi: null, platformUserId: null }` is the documented
+   * "show me only the always-visible scenarios" filter, not "show me everything".
+   */
+  platformUserId: string | null;
+}>;
+
 export type DshScenarioCreateInput = Readonly<{
   scenarioId: string;
   title: string;
@@ -371,6 +406,8 @@ export type DshScenarioCreateInput = Readonly<{
   description: string;
   /** Resolved by the service; always the same value the payload carries. */
   businessSystem: string;
+  /** Resolved by the service; `ALL` when the request names no scope. */
+  scope: DshScenarioScopeInput;
   /** Server-computed; a client-supplied version never reaches this input. */
   version: string;
   /** Server-computed; a client-supplied revision never reaches this input. */
@@ -388,6 +425,8 @@ export type DshScenarioUpdatePatch = Readonly<{
   category: string;
   description: string;
   businessSystem: string;
+  /** Fully resolved by the service: an omitted scope in the request means "keep the current one". */
+  scope: DshScenarioScopeInput;
   version: string;
   revision: number;
   scenarioPayload: unknown;
@@ -422,20 +461,102 @@ export interface DshScenarioRepository {
   /**
    * Non-deleted scenarios. `includeArchived` mirrors the Admin view; the plugin only sees
    * PUBLISHED. `businessSystem` is an exact, case-insensitive filter — one workspace at a time.
+   *
+   * `visibility` is the DSH-02 scope filter. When supplied, a scenario is returned only if it is
+   * `ALL`, or its business units contain the caller's, or the caller is on its allow-list. The
+   * filtering happens in SQL so a restricted scenario is never materialised into a response that
+   * has to post-filter it.
    */
-  listVisible(includeArchived: boolean, businessSystem?: string): Promise<readonly DshStandardScenarioRecord[]>;
-  /** Tombstones for the plugin's local cleanup. */
+  listVisible(
+    includeArchived: boolean,
+    businessSystem?: string,
+    visibility?: DshScenarioVisibilityFilter,
+  ): Promise<readonly DshStandardScenarioRecord[]>;
+  /** Tombstones for the plugin's local cleanup. Deliberately unfiltered — see the API doc's known limits. */
   listDeletedIds(): Promise<readonly string[]>;
   getById(scenarioId: string): Promise<DshStandardScenarioRecord | undefined>;
   /** Row-locked read; callers must already be inside the store transaction. */
   getByIdForUpdate(scenarioId: string): Promise<DshStandardScenarioRecord | undefined>;
   insert(input: DshScenarioCreateInput): Promise<DshStandardScenarioRecord>;
   update(scenarioId: string, patch: DshScenarioUpdatePatch): Promise<DshStandardScenarioRecord>;
+  /** Every scenario's grants in one query, for the Admin list header counts. */
+  listScopes(scenarioIds?: readonly string[]): Promise<ReadonlyMap<string, DshScenarioScopeInput>>;
   listFiles(scenarioId: string): Promise<readonly DshScenarioFileMetaRecord[]>;
   getFile(scenarioId: string, attachmentId: string): Promise<DshScenarioFileContentRecord | undefined>;
   insertFile(input: DshScenarioFileInsert): Promise<DshScenarioFileMetaRecord>;
   deleteFile(scenarioId: string, attachmentId: string): Promise<boolean>;
   deleteFilesForScenario(scenarioId: string): Promise<number>;
+}
+
+export type BusinessUnitCreateInput = Readonly<{
+  businessUnitApi: string;
+  label: string;
+  enabled: boolean;
+  remark: string | null;
+}>;
+
+export type BusinessUnitUpdateInput = Readonly<{
+  label: string;
+  enabled: boolean;
+  remark: string | null;
+  rowVersion: string;
+}>;
+
+/**
+ * Business units are master data (DSH-02).
+ *
+ * `delete` is intentionally a physical delete guarded by `countReferences`: the operator is told
+ * which scenarios and users still point at the unit instead of the row being silently disabled,
+ * because a disabled unit still resolves for the scenarios already granted to it.
+ */
+export interface BusinessUnitRepository {
+  list(includeDisabled: boolean): Promise<readonly BusinessUnitRecord[]>;
+  getByApi(businessUnitApi: string): Promise<BusinessUnitRecord | undefined>;
+  /** Existence check for a scope write: every granted API must resolve, or the grant is rejected. */
+  findExistingApis(businessUnitApis: readonly string[]): Promise<readonly string[]>;
+  create(input: BusinessUnitCreateInput): Promise<BusinessUnitRecord>;
+  update(businessUnitApi: string, input: BusinessUnitUpdateInput): Promise<BusinessUnitRecord>;
+  delete(businessUnitApi: string, rowVersion: string): Promise<void>;
+  countScenarioReferences(businessUnitApi: string): Promise<number>;
+  countUserReferences(businessUnitApi: string): Promise<number>;
+}
+
+export type PlatformUserListOptions = ListOptions & Readonly<{
+  keyword?: string;
+  businessUnitApi?: string;
+  includeDisabled?: boolean;
+}>;
+
+export type PlatformUserCreateInput = Readonly<{
+  platformUserId: string;
+  userName: string;
+  businessUnitApi: string | null;
+  enabled: boolean;
+  source: PlatformUserSource;
+  remark: string | null;
+}>;
+
+export type PlatformUserUpdateInput = Readonly<{
+  userName: string;
+  businessUnitApi: string | null;
+  enabled: boolean;
+  remark: string | null;
+  rowVersion: string;
+}>;
+
+/**
+ * The platform-user registry (DSH-02).
+ *
+ * This is the only place a person's business unit is stored. `getByPlatformUserId` is on the DSH
+ * request path (one row per request), so it must stay a single indexed lookup and must not join the
+ * identity route: a non-Salesforce user has no route row at all.
+ */
+export interface PlatformUserRepository {
+  list(options: PlatformUserListOptions): Promise<TotalPage<PlatformUserRecord>>;
+  getByPlatformUserId(platformUserId: string): Promise<PlatformUserRecord | undefined>;
+  create(input: PlatformUserCreateInput): Promise<PlatformUserRecord>;
+  update(platformUserId: string, input: PlatformUserUpdateInput): Promise<PlatformUserRecord>;
+  delete(platformUserId: string, rowVersion: string): Promise<void>;
 }
 
 export type ControlPlaneRepositories = Readonly<{
@@ -449,6 +570,8 @@ export type ControlPlaneRepositories = Readonly<{
   runtimeSettings: RuntimeSettingRepository;
   audits: AuditRepository;
   dshScenarios: DshScenarioRepository;
+  businessUnits: BusinessUnitRepository;
+  platformUsers: PlatformUserRepository;
 }>;
 
 export type ControlPlaneRepositoriesWithAuditTrace = ControlPlaneRepositories & Readonly<{

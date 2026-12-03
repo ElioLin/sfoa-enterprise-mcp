@@ -1,5 +1,9 @@
 import { z } from 'zod';
-import type { DshScenarioAttachmentMeta, DshStandardScenarioRecord } from './contracts.js';
+import {
+  DSH_SCENARIO_SCOPE_MODES,
+  type DshScenarioAttachmentMeta,
+  type DshStandardScenarioRecord,
+} from './contracts.js';
 
 /**
  * DSH Standard Scenarios wire contract (DSH-01).
@@ -72,6 +76,33 @@ export const DSH_SCENARIO_EDITABLE_STATUSES = ['PUBLISHED', 'ARCHIVED'] as const
 export const dshScenarioEditableStatusSchema = z.enum(DSH_SCENARIO_EDITABLE_STATUSES);
 
 /**
+ * Visibility scope (DSH-02).
+ *
+ * `businessUnitApi` is an operator-chosen code, not a display name, so it is constrained the way
+ * every other indexed identifier here is: URL-safe, no whitespace, and stable enough to be compared
+ * byte-for-byte. The 64-character ceiling matches the column.
+ *
+ * The two lists are bounded so one scenario cannot become an enumeration of the whole company, and
+ * `scopeMode` is required whenever the block is present: a partial block that omits it would have to
+ * guess between "widen to everyone" and "keep restricted", and either guess is a security decision
+ * the caller should have made.
+ */
+export const DSH_BUSINESS_UNIT_API_MAX_LENGTH = 64;
+export const DSH_SCENARIO_SCOPE_UNIT_LIMIT = 50;
+export const DSH_SCENARIO_SCOPE_USER_LIMIT = 500;
+
+export const dshBusinessUnitApiSchema = z.string().trim()
+  .regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/u);
+
+export const dshPlatformUserIdSchema = z.string().trim().min(1).max(128);
+
+export const dshScenarioScopeSchema = z.object({
+  scopeMode: z.enum(DSH_SCENARIO_SCOPE_MODES),
+  businessUnitApis: z.array(dshBusinessUnitApiSchema).max(DSH_SCENARIO_SCOPE_UNIT_LIMIT).optional(),
+  allowedPlatformUserIds: z.array(dshPlatformUserIdSchema).max(DSH_SCENARIO_SCOPE_USER_LIMIT).optional(),
+}).strict();
+
+/**
  * The plugin-owned configuration document. The server only constrains what it must:
  * `pinnedSkills` is a bounded string list, the three named strings are bounded, and
  * `prePinnedContext` is an object. Everything else a newer plugin adds is preserved verbatim
@@ -107,6 +138,11 @@ export const dshScenarioCreateSchema = z.object({
    * the payload; the server reads both and never requires the client to send this one.
    */
   businessSystem: dshBusinessSystemSchema.optional(),
+  /**
+   * Optional for the same reason as `businessSystem`: an existing plugin has never sent it, and a
+   * create that omits it must produce the company-wide scenario it always produced.
+   */
+  scope: dshScenarioScopeSchema.optional(),
   scenarioPayload: dshScenarioPayloadSchema,
   status: dshScenarioEditableStatusSchema.optional(),
 }).strict();
@@ -121,11 +157,13 @@ export const dshScenarioUpdateSchema = z.object({
   category: dshScenarioCategorySchema.optional(),
   description: dshScenarioDescriptionSchema.optional(),
   businessSystem: dshBusinessSystemSchema.optional(),
+  /** Omitted keeps the stored scope; `ALL` widens and clears both grant lists. */
+  scope: dshScenarioScopeSchema.optional(),
   scenarioPayload: dshScenarioPayloadSchema.optional(),
   status: dshScenarioEditableStatusSchema.optional(),
 }).strict().refine(
   (value) => Object.values(value).some((entry) => entry !== undefined),
-  'At least one of title, category, description, businessSystem, scenarioPayload or status is required.',
+  'At least one of title, category, description, businessSystem, scope, scenarioPayload or status is required.',
 );
 
 export const dshScenarioListQuerySchema = z.object({
@@ -167,6 +205,13 @@ export type DshScenarioAuthDto = Readonly<{
   platformUserId: string | null;
   crmUsername: string | null;
   canManageStandardScenario: boolean;
+  /**
+   * DSH-02. The caller's business unit, resolved from the platform-user registry, and its display
+   * label. Both are null for an unauthenticated caller and for a registered user who has not been
+   * classified yet — which is exactly the state that sees only always-visible scenarios.
+   */
+  businessUnitApi: string | null;
+  businessUnitLabel: string | null;
 }>;
 
 export type DshScenarioListResponse = Readonly<{

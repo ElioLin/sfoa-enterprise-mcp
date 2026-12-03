@@ -33,6 +33,13 @@ const BUNTU_TOKENS: Readonly<Record<string, string>> = Object.freeze({
   'buntu-manager': 'platform-manager',
   'buntu-normal': 'platform-normal',
   'buntu-disabled-route': 'platform-disabled',
+  // DSH-02: business-unit members. `buntu-c` is a platform user with a profile and no identity
+  // route at all — the non-Salesforce case this feature exists to admit.
+  'buntu-a': 'platform-a',
+  'buntu-b': 'platform-b',
+  'buntu-c': 'platform-c',
+  'buntu-void': 'platform-void',
+  'buntu-dormant': 'platform-dormant',
 });
 
 class FakeBuntuValidator implements BuntuTokenValidator {
@@ -221,6 +228,7 @@ test('DSH-01 permission chain: an ungranted route reads the catalogue but is ref
   }>;
   assert.deepEqual(anonymousBody.auth, {
     authenticated: false, platformUserId: null, crmUsername: null, canManageStandardScenario: false,
+    businessUnitApi: null, businessUnitLabel: null,
   });
   assert.deepEqual(anonymousBody.scenarios, []);
   assert.deepEqual(anonymousBody.deletedScenarioIds, []);
@@ -238,6 +246,8 @@ test('DSH-01 permission chain: an ungranted route reads the catalogue but is ref
     platformUserId: 'platform-normal',
     crmUsername: 'normal@example.invalid',
     canManageStandardScenario: false,
+    businessUnitApi: null,
+    businessUnitLabel: null,
   });
 
   const scenario = { scenarioId: 'lead-triage', title: '商机跟进', description: '标准商机跟进场景', scenarioPayload: {} };
@@ -266,6 +276,8 @@ test('DSH-01 permission chain: an ungranted route reads the catalogue but is ref
     platformUserId: 'platform-normal',
     crmUsername: 'normal@example.invalid',
     canManageStandardScenario: true,
+    businessUnitApi: null,
+    businessUnitLabel: null,
   });
   const created = await jsonRequest(harness.root, '/scenarios', { method: 'POST', token: 'buntu-normal', body: scenario });
   assert.equal(created.status, 201);
@@ -276,6 +288,8 @@ test('DSH-01 permission chain: an ungranted route reads the catalogue but is ref
     platformUserId: null,
     crmUsername: null,
     canManageStandardScenario: false,
+    businessUnitApi: null,
+    businessUnitLabel: null,
   });
 });
 
@@ -485,6 +499,8 @@ test('DSH-01 identity carriers: header, query and body all resolve the same plat
     platformUserId: 'platform-manager',
     crmUsername: 'manager@example.invalid',
     canManageStandardScenario: true,
+    businessUnitApi: null,
+    businessUnitLabel: null,
   });
 });
 
@@ -508,6 +524,8 @@ test('DSH-01 Admin Console path: session identity, module gate, CSRF and archive
     platformUserId: null,
     crmUsername: null,
     canManageStandardScenario: true,
+    businessUnitApi: null,
+    businessUnitLabel: null,
   });
 
   // The Console reaches the same catalogue through `/admin/api/dsh`, so the ADR-0034 module gate
@@ -779,6 +797,190 @@ type DshScenarioBody = Readonly<{
     downloadUrl: string;
   }>[];
 }>;
+
+type DshScopeScenarioBody = DshScenarioBody & Readonly<{
+  scopeMode: string;
+  businessUnitApis: readonly string[];
+  allowedPlatformUserIds: readonly string[];
+}>;
+
+/**
+ * DSH-02 acceptance: who sees which standard scenario.
+ *
+ * The matrix is deliberately small but complete — one `ALL` scenario, one business-unit scenario,
+ * one allow-list scenario, and five caller shapes: business unit A, business unit B, a platform
+ * user with a profile and *no* identity route, a profile with no business unit, and a caller with
+ * no credential. The last two exist to prove that "no business unit" means "always-visible
+ * scenarios only" and never "every business unit".
+ */
+test('DSH-02 visibility scope: business units, allow-list, non-CRM users and attachment parity', async (context) => {
+  const harness = await startHarness();
+  context.after(() => harness.server.close());
+
+  const units = harness.store.repositories.businessUnits;
+  await units.create({ businessUnitApi: 'BU_A', label: '事业体A', enabled: true, remark: null });
+  await units.create({ businessUnitApi: 'BU_B', label: '事业体B', enabled: true, remark: null });
+
+  const users = harness.store.repositories.platformUsers;
+  const profile = async (platformUserId: string, businessUnitApi: string | null) => users.create({
+    platformUserId,
+    userName: `${platformUserId} 姓名`,
+    businessUnitApi,
+    enabled: true,
+    source: 'MANUAL',
+    remark: null,
+  });
+  await profile('platform-a', 'BU_A');
+  await profile('platform-b', 'BU_B');
+  // Registered and classified, but deliberately without an identity route: a non-CRM user.
+  await profile('platform-c', 'BU_A');
+  // Registered but not yet classified.
+  await profile('platform-void', null);
+  const dormant = await profile('platform-dormant', 'BU_A');
+  await users.update('platform-dormant', {
+    userName: dormant.userName, businessUnitApi: 'BU_A', enabled: false, remark: null, rowVersion: dormant.rowVersion,
+  });
+
+  await createRoute(harness.store, 'platform-a', 'a@example.invalid');
+  await createRoute(harness.store, 'platform-b', 'b@example.invalid');
+
+  const manager = 'buntu-manager';
+  const createScenario = async (body: unknown): Promise<void> => {
+    const response = await jsonRequest(harness.root, '/scenarios', { method: 'POST', token: manager, body });
+    assert.equal(response.status, 201, `create ${JSON.stringify(body)}`);
+  };
+  await createScenario({ scenarioId: 'all-scene', title: '全员场景', description: '所有调用者可见', scenarioPayload: {} });
+  await createScenario({
+    scenarioId: 'bu-a-scene', title: 'A 事业体场景', description: '仅 A 事业体可见',
+    scenarioPayload: {}, scope: { scopeMode: 'RESTRICTED', businessUnitApis: ['BU_A'] },
+  });
+  await createScenario({
+    scenarioId: 'allow-scene', title: '白名单场景', description: '仅指定用户可见',
+    scenarioPayload: {}, scope: { scopeMode: 'RESTRICTED', allowedPlatformUserIds: ['platform-b'] },
+  });
+
+  const catalogue = async (token?: string) => {
+    const response = await jsonRequest(harness.root, '/scenarios', token ? { token } : {});
+    assert.equal(response.status, 200);
+    return response.json() as Promise<Readonly<{
+      auth: Readonly<{ authenticated: boolean; businessUnitApi: string | null; businessUnitLabel: string | null }>;
+      scenarios: readonly DshScopeScenarioBody[];
+    }>>;
+  };
+  const ids = async (token?: string) => (await catalogue(token)).scenarios.map((s) => s.scenarioId).sort();
+
+  assert.deepEqual(await ids('buntu-a'), ['all-scene', 'bu-a-scene']);
+  assert.deepEqual(await ids('buntu-b'), ['all-scene', 'allow-scene']);
+
+  // A profile authenticates the caller and supplies the business unit, with no route in sight.
+  const nonCrm = await catalogue('buntu-c');
+  assert.equal(nonCrm.auth.authenticated, true);
+  assert.equal(nonCrm.auth.businessUnitApi, 'BU_A');
+  assert.equal(nonCrm.auth.businessUnitLabel, '事业体A');
+  assert.deepEqual(nonCrm.scenarios.map((s) => s.scenarioId).sort(), ['all-scene', 'bu-a-scene']);
+
+  // Authenticating is not authorizing: publishing still needs the route capability.
+  const nonCrmWrite = await jsonRequest(harness.root, '/scenarios', {
+    method: 'POST', token: 'buntu-c',
+    body: { scenarioId: 'non-crm', title: '越权发布', description: '应当被拒绝', scenarioPayload: {} },
+  });
+  assert.equal(nonCrmWrite.status, 403);
+
+  // No business unit, an anonymous caller and a disabled profile all see the same single scenario.
+  for (const token of ['buntu-void', undefined, 'buntu-dormant'] as const) {
+    assert.deepEqual(await ids(token), ['all-scene'], `caller ${token ?? '<anonymous>'}`);
+  }
+  assert.equal((await catalogue('buntu-dormant')).auth.authenticated, false);
+
+  // The allow-list names colleagues, so only a manager receives it.
+  const managerView = await catalogue(manager);
+  assert.deepEqual(
+    managerView.scenarios.find((s) => s.scenarioId === 'allow-scene')?.allowedPlatformUserIds,
+    ['platform-b'],
+  );
+  const bView = await catalogue('buntu-b');
+  assert.deepEqual(bView.scenarios.find((s) => s.scenarioId === 'allow-scene')?.allowedPlatformUserIds, []);
+
+  // Attachment bytes obey the same rule as the list entry: knowing the id is not access.
+  const upload = await jsonRequest(harness.root, '/scenarios/bu-a-scene/attachments', {
+    method: 'POST', token: manager,
+    body: { fileName: 'scope.txt', mimeType: 'text/plain', contentBase64: Buffer.from('scope').toString('base64') },
+  });
+  assert.equal(upload.status, 201);
+  const attachmentId = (await upload.json() as Readonly<{ attachment: Readonly<{ attachmentId: string }> }>)
+    .attachment.attachmentId;
+  const download = (token: string) => fetch(
+    `${harness.root}/api/dsh/scenarios/bu-a-scene/attachments/${attachmentId}`,
+    { headers: authHeaders(token) },
+  );
+  assert.equal((await download('buntu-a')).status, 200);
+  assert.equal((await download('buntu-b')).status, 404);
+  assert.equal((await download('buntu-c')).status, 200);
+
+  // A 1.16.1-style edit carries no scope field at all; the stored restriction must survive it.
+  const legacyEdit = await jsonRequest(harness.root, '/scenarios/bu-a-scene', {
+    method: 'PUT', token: manager, body: { title: 'A 事业体场景（运营改名）' },
+  });
+  assert.equal(legacyEdit.status, 200);
+  const edited = (await legacyEdit.json() as Readonly<{ scenario: DshScopeScenarioBody }>).scenario;
+  assert.equal(edited.scopeMode, 'RESTRICTED');
+  assert.deepEqual(edited.businessUnitApis, ['BU_A']);
+  assert.deepEqual(await ids('buntu-b'), ['all-scene', 'allow-scene']);
+
+  // A RESTRICTED scenario granting nothing would be unreachable, so it is refused at the contract.
+  const unreachable = await jsonRequest(harness.root, '/scenarios', {
+    method: 'POST', token: manager,
+    body: {
+      scenarioId: 'unreachable', title: '无授权受限场景', description: 'x', scenarioPayload: {},
+      scope: { scopeMode: 'RESTRICTED' },
+    },
+  });
+  assert.equal(unreachable.status, 400);
+
+  // A grant naming a business unit that does not exist can never match anyone; it is refused too.
+  const unknownUnit = await jsonRequest(harness.root, '/scenarios', {
+    method: 'POST', token: manager,
+    body: {
+      scenarioId: 'unknown-unit', title: '未知事业体场景', description: 'x', scenarioPayload: {},
+      scope: { scopeMode: 'RESTRICTED', businessUnitApis: ['BU_UNKNOWN'] },
+    },
+  });
+  assert.equal(unknownUnit.status, 400);
+});
+
+/**
+ * The business-unit vocabulary the plugin reads instead of shipping its own list.
+ *
+ * Disabled units are omitted (they must not be offered for a new grant) and an unauthenticated
+ * caller receives an empty list with `authenticated: false` rather than an error, so a plugin
+ * screen that is otherwise rendering fine does not break.
+ */
+test('DSH-02 business units: authenticated vocabulary, anonymous empty list, disabled excluded', async (context) => {
+  const harness = await startHarness();
+  context.after(() => harness.server.close());
+  // The token map is shared with the scope test, so this caller needs a route of its own here.
+  await createRoute(harness.store, 'platform-a', 'a@example.invalid');
+  const units = harness.store.repositories.businessUnits;
+  await units.create({ businessUnitApi: 'BU_A', label: '事业体A', enabled: true, remark: null });
+  const retired = await units.create({ businessUnitApi: 'BU_OLD', label: '已停用事业体', enabled: true, remark: null });
+  await units.update('BU_OLD', {
+    label: retired.label, enabled: false, remark: null, rowVersion: retired.rowVersion,
+  });
+
+  const read = async (token?: string) => {
+    const response = await jsonRequest(harness.root, '/business-units', token ? { token } : {});
+    assert.equal(response.status, 200);
+    return response.json() as Promise<Readonly<{
+      auth: Readonly<{ authenticated: boolean }>;
+      businessUnits: readonly Readonly<{ api: string; label: string }>[];
+    }>>;
+  };
+
+  assert.deepEqual((await read('buntu-a')).businessUnits, [{ api: 'BU_A', label: '事业体A' }]);
+  const anonymous = await read();
+  assert.equal(anonymous.auth.authenticated, false);
+  assert.deepEqual(anonymous.businessUnits, []);
+});
 
 function sha256(value: Buffer): string {
   return createHash('sha256').update(value).digest('hex');

@@ -14,6 +14,8 @@ import { useSession } from './session.js';
 const DashboardPage = lazy(() => import('./pages/DashboardPage.js'));
 const IdentityRoutesPage = lazy(() => import('./pages/IdentityRoutesPage.js'));
 const StandardScenariosPage = lazy(() => import('./pages/StandardScenariosPage.js'));
+const BusinessUnitsPage = lazy(() => import('./pages/BusinessUnitsPage.js'));
+const PlatformUsersPage = lazy(() => import('./pages/PlatformUsersPage.js'));
 const ToolGovernancePage = lazy(() => import('./pages/ToolGovernancePage.js'));
 const DmlPoliciesPage = lazy(() => import('./pages/DmlPoliciesPage.js'));
 const DiagnosticPage = lazy(() => import('./pages/DiagnosticPage.js'));
@@ -53,6 +55,8 @@ export function App() {
                 <Route index element={<LandingRedirect />} />
                 <Route path="/dashboard" element={<DashboardPage />} />
                 <Route path="/identity-routes" element={<IdentityRoutesPage />} />
+                <Route path="/platform-users" element={<PlatformUsersPage />} />
+                <Route path="/business-units" element={<BusinessUnitsPage />} />
                 <Route path="/standard-scenarios" element={<StandardScenariosPage />} />
                 <Route path="/tool-governance" element={<ToolGovernancePage />} />
                 <Route path="/dml-policies" element={<DmlPoliciesPage />} />

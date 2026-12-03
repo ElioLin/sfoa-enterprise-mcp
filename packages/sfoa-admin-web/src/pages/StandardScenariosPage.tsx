@@ -23,6 +23,7 @@ import {
   Input,
   Modal,
   Popconfirm,
+  Radio,
   Select,
   Space,
   Tag,
@@ -31,8 +32,8 @@ import {
   Upload,
 } from 'antd';
 import { useEffect, useMemo, useState } from 'react';
-import type { DshStandardScenarioRecord } from '@sfoa/control-plane';
-import { adminApi } from '../api/client.js';
+import type { DshScenarioScopeMode, DshStandardScenarioRecord } from '@sfoa/control-plane';
+import { adminApi, type DshScenarioScopeBody } from '../api/client.js';
 import { PageFrame } from '../components/PageFrame.js';
 import { ErrorState, LoadingState, MutationError } from '../components/QueryState.js';
 import { StatusTag } from '../components/StatusTag.js';
@@ -59,6 +60,13 @@ type ScenarioForm = Readonly<{
   businessSystem: string;
   description: string;
   status: 'PUBLISHED' | 'ARCHIVED';
+  /**
+   * DSH-02 visibility scope. `ALL` is what every scenario created before this feature means, so it
+   * stays the default and the widest; `RESTRICTED` is the union of the two grant lists below.
+   */
+  scopeMode: DshScenarioScopeMode;
+  businessUnitApis: string[];
+  allowedPlatformUserIds: string[];
   payloadText: string;
 }>;
 
@@ -85,6 +93,25 @@ export default function StandardScenariosPage() {
   const editing = editingId === 'create' || editingId === null
     ? null
     : scenarios.find((scenario) => scenario.scenarioId === editingId) ?? null;
+
+  /**
+   * The scope editor reads both registers. Disabled units are loaded on purpose: a stored grant may
+   * point at a unit that has since been disabled, and the form has to show what is actually stored
+   * rather than silently dropping it.
+   */
+  const units = useQuery({ queryKey: ['business-units', 'all'], queryFn: () => adminApi.businessUnits(true) });
+  const unitOptions = useMemo(
+    () => (units.data?.items ?? []).map((unit) => ({
+      value: unit.businessUnitApi,
+      label: unit.enabled ? unit.label : `${unit.label}（已停用）`,
+    })),
+    [units.data],
+  );
+  const scopeMode = Form.useWatch('scopeMode', form) ?? 'ALL';
+  /** The "at least one grant" rule spans three fields, so all three re-run it. */
+  const revalidateScope = (): void => {
+    void form.validateFields(['scopeMode']).catch(() => undefined);
+  };
 
   const businessSystemOptions = useMemo(() => {
     const counts = new Map<string, number>();
@@ -133,6 +160,7 @@ export default function StandardScenariosPage() {
   const save = useMutation({
     mutationFn: async (values: ScenarioForm) => {
       const scenarioPayload = parsePayload(values.payloadText);
+      const scope = buildScope(values);
       if (editingId === 'create') {
         return adminApi.createDshScenario({
           scenarioId: values.scenarioId.trim(),
@@ -140,6 +168,7 @@ export default function StandardScenariosPage() {
           ...(values.category.trim() ? { category: values.category.trim() } : {}),
           description: values.description.trim(),
           businessSystem: values.businessSystem.trim(),
+          scope,
           scenarioPayload,
           status: values.status,
         });
@@ -152,6 +181,7 @@ export default function StandardScenariosPage() {
         description: values.description.trim(),
         businessSystem: values.businessSystem.trim(),
         status: values.status,
+        scope,
         // Only send the payload when the operator actually changed it: every PUT is a new edition.
         ...(currentPayload === values.payloadText ? {} : { scenarioPayload }),
       });
@@ -226,6 +256,9 @@ export default function StandardScenariosPage() {
       businessSystem: DEFAULT_BUSINESS_SYSTEM,
       description: '',
       status: 'PUBLISHED',
+      scopeMode: 'ALL',
+      businessUnitApis: [],
+      allowedPlatformUserIds: [],
       payloadText: defaultPayloadText(),
     });
     setEditingId('create');
@@ -239,6 +272,9 @@ export default function StandardScenariosPage() {
       businessSystem: scenario.businessSystem,
       description: scenario.description,
       status: scenario.status === 'ARCHIVED' ? 'ARCHIVED' : 'PUBLISHED',
+      scopeMode: scenario.scopeMode ?? 'ALL',
+      businessUnitApis: [...(scenario.businessUnitApis ?? [])],
+      allowedPlatformUserIds: [...(scenario.allowedPlatformUserIds ?? [])],
       payloadText: JSON.stringify(scenario.scenarioPayload ?? {}, null, 2),
     });
     setEditingId(scenario.scenarioId);
@@ -273,7 +309,7 @@ export default function StandardScenariosPage() {
   return (
     <PageFrame
       title="标准场景管理"
-      description="维护 DSH 插件可分发的标准场景：普通用户安装后只读，每次编辑由服务端自动升版并推送给插件端。"
+      description="维护 DSH 插件可分发的标准场景：普通用户安装后只读，每次编辑由服务端自动升版并推送给插件端；可见范围按事业体与指定用户控制。"
       action={
         <Space wrap>
           <Button type="primary" icon={<PlusOutlined />} onClick={openCreate}>新建标准场景</Button>
@@ -413,6 +449,56 @@ export default function StandardScenariosPage() {
             />
           </Form.Item>
           <Form.Item
+            name="scopeMode"
+            label="可见范围"
+            extra="决定插件端哪些用户能看到并安装该场景。收窄范围后，已安装该场景但不再命中的用户在下次同步时不再获得它。"
+            rules={[{
+              validator: async (_rule, value: DshScenarioScopeMode) => {
+                if (value !== 'RESTRICTED') return;
+                const units = (form.getFieldValue('businessUnitApis') as string[] | undefined) ?? [];
+                const users = (form.getFieldValue('allowedPlatformUserIds') as string[] | undefined) ?? [];
+                if (units.length === 0 && users.length === 0) {
+                  throw new Error('指定范围至少需要选择 1 个事业体，或指定 1 个平台用户。');
+                }
+              },
+            }]}
+          >
+            <Radio.Group
+              onChange={revalidateScope}
+              options={[
+                { value: 'ALL', label: '全员可见' },
+                { value: 'RESTRICTED', label: '指定范围（事业体 ∪ 指定用户）' },
+              ]}
+            />
+          </Form.Item>
+          {scopeMode === 'RESTRICTED' ? (
+            <>
+              <Form.Item
+                name="businessUnitApis"
+                label="按事业体授权"
+                extra="用户所属事业体命中任一选中项即可见。事业体在「事业体管理」中维护。"
+              >
+                <Select<string[]>
+                  mode="multiple"
+                  allowClear
+                  showSearch
+                  optionFilterProp="label"
+                  placeholder="选择事业体（可多选）"
+                  loading={units.isFetching}
+                  options={unitOptions}
+                  onChange={revalidateScope}
+                />
+              </Form.Item>
+              <Form.Item
+                name="allowedPlatformUserIds"
+                label="额外指定用户"
+                extra="用于跨事业体的个别例外。可直接粘贴「用户与事业体」中的平台用户编号后回车。"
+              >
+                <PlatformUserPicker onChange={revalidateScope} />
+              </Form.Item>
+            </>
+          ) : null}
+          <Form.Item
             name="payloadText"
             label="场景配置 Payload（JSON）"
             extra="保存时服务端会强制写入 sourceType=COMPANY_STANDARD、readonlyForNormalUser=true 与业务系统，普通用户无法直接修改标准场景。"
@@ -526,6 +612,13 @@ function ScenarioCard({
       </Typography.Paragraph>
 
       <div className="scenario-section">
+        <Typography.Text type="secondary">可见范围</Typography.Text>
+        <div className="scenario-section-body">
+          <ScenarioScopeChips scenario={scenario} />
+        </div>
+      </div>
+
+      <div className="scenario-section">
         <Typography.Text type="secondary">绑定 Skill</Typography.Text>
         <div className="scenario-section-body">
           {pinnedSkills.length
@@ -570,11 +663,105 @@ function ScenarioCard({
 }
 
 /**
+ * The card's summary of `scopeMode`: `ALL` is one chip, `RESTRICTED` shows the units and a count of
+ * the individual grants. An operator scanning the grid needs to answer "who can see this" without
+ * opening the editor.
+ */
+function ScenarioScopeChips({ scenario }: Readonly<{ scenario: DshStandardScenarioRecord }>) {
+  // Defensive on purpose: a Console mixed-versioned against an older Admin API has no scope fields,
+  // and "no scope" means exactly what the columns default to — everyone.
+  const scopeMode: DshScenarioScopeMode = scenario.scopeMode ?? 'ALL';
+  const businessUnitApis = scenario.businessUnitApis ?? [];
+  const allowedPlatformUserIds = scenario.allowedPlatformUserIds ?? [];
+  if (scopeMode === 'ALL') {
+    return <Tag color="green" icon={<AppstoreOutlined />}>全员可见</Tag>;
+  }
+  const individual = allowedPlatformUserIds.length;
+  return (
+    <Space size={4} wrap>
+      {businessUnitApis.length ? (
+        <OverflowTags values={businessUnitApis} color="blue" emptyText="不限事业体" />
+      ) : <Typography.Text type="secondary">不限事业体</Typography.Text>}
+      {individual ? (
+        <Tooltip title={allowedPlatformUserIds.join('、')}>
+          <Tag color="geekblue">指定用户 {individual} 人</Tag>
+        </Tooltip>
+      ) : null}
+    </Space>
+  );
+}
+
+/**
+ * The per-person grant picker. It is a free-text `tags` select because the contract allows naming a
+ * platform user id directly — which is how the DSH plugin's own "指定用户" flow was described — while
+ * the server-side registry supplies the searchable suggestions.
+ */
+function PlatformUserPicker({ value, onChange }: Readonly<{ value?: string[]; onChange?(): void }>) {
+  const [keyword, setKeyword] = useState('');
+  const [debounced, setDebounced] = useState('');
+  useEffect(() => {
+    const timer = setTimeout(() => setDebounced(keyword.trim()), 300);
+    return () => clearTimeout(timer);
+  }, [keyword]);
+  const query = useQuery({
+    queryKey: ['platform-users', 'picker', debounced],
+    queryFn: () => adminApi.platformUsers({ limit: 50, offset: 0, ...(debounced ? { keyword: debounced } : {}) }),
+  });
+  const options = (query.data?.items ?? []).map((user) => ({
+    value: user.platformUserId,
+    label: `${user.userName}（${user.platformUserId}）`,
+  }));
+  return (
+    <Select<string[]>
+      mode="tags"
+      allowClear
+      showSearch
+      filterOption={false}
+      value={value ?? []}
+      loading={query.isFetching}
+      options={options}
+      placeholder="搜索用户名称，或粘贴平台用户编号后回车"
+      tokenSeparators={[',', '，', ' ', '、']}
+      notFoundContent={query.isFetching ? '搜索中…' : '未找到匹配的平台用户，可直接回车使用输入的编号'}
+      onSearch={setKeyword}
+      onChange={() => onChange?.()}
+    />
+  );
+}
+
+/**
+ * `RESTRICTED` with no grants is refused by the server: it would hide the scenario from everyone,
+ * which is indistinguishable from a bug to the person who cannot see it. The form therefore sends
+ * the selected lists only in `RESTRICTED` mode, and `ALL` clears them on the server side.
+ */
+function buildScope(values: ScenarioForm): DshScenarioScopeBody {
+  if (values.scopeMode !== 'RESTRICTED') return { scopeMode: 'ALL' };
+  const businessUnitApis = uniqueTrimmed(values.businessUnitApis);
+  const allowedPlatformUserIds = uniqueTrimmed(values.allowedPlatformUserIds);
+  return {
+    scopeMode: 'RESTRICTED',
+    ...(businessUnitApis.length ? { businessUnitApis } : {}),
+    ...(allowedPlatformUserIds.length ? { allowedPlatformUserIds } : {}),
+  };
+}
+
+function uniqueTrimmed(values: readonly string[] | undefined): readonly string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const value of values ?? []) {
+    const trimmed = value.trim();
+    if (trimmed === '' || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    result.push(trimmed);
+  }
+  return result;
+}
+
+/**
  * Tags past the visible limit are folded into one `+N` chip whose tooltip lists the rest. Rendering
  * them all would make a card with twelve Skills twice as tall as its neighbours, and the grid is
  * read as a catalogue: rows of equal cards are easier to scan than a ragged column.
- */
-function OverflowTags({ values, color, emptyText }: Readonly<{ values: readonly string[]; color: string; emptyText: string }>) {
+ */function OverflowTags({ values, color, emptyText }: Readonly<{ values: readonly string[]; color: string; emptyText: string }>) {
   if (values.length === 0) return <Typography.Text type="secondary">{emptyText}</Typography.Text>;
   const visible = values.slice(0, MAX_VISIBLE_TAGS);
   const hidden = values.slice(MAX_VISIBLE_TAGS);

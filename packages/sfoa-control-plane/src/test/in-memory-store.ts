@@ -7,14 +7,17 @@ import {
   type AuditPayloadEvidenceRecord,
   type AuditPayloadEvidenceSummaryRecord,
   type AuditRecord,
+  type BusinessUnitRecord,
   type DiagnosticConfigRecord,
   type DmlPolicyRecord,
   type DshScenarioFileContentRecord,
+  type DshScenarioScopeInput,
   type DshStandardScenarioRecord,
   type IdentityCredentialRecord,
   type IdentityRouteRecord,
   type ManagedDmlFieldRuleRecord,
   type Page,
+  type PlatformUserRecord,
   type RuntimeSettingKey,
   type RuntimeSettingRecord,
   type SalesforceApiCallRecord,
@@ -24,6 +27,8 @@ import type {
   AuditEventCreateInput,
   AuditPayloadEvidenceCreateInput,
   AuditWrite,
+  BusinessUnitCreateInput,
+  BusinessUnitUpdateInput,
   ControlPlaneRepositories,
   ControlPlaneRepositoriesWithAuditTrace,
   DiagnosticConfigWriteInput,
@@ -34,6 +39,9 @@ import type {
   ListOptions,
   ManagedDmlFieldRuleCreateInput,
   ManagedDmlFieldRuleUpdateInput,
+  PlatformUserCreateInput,
+  PlatformUserListOptions,
+  PlatformUserUpdateInput,
   SalesforceApiCallCreateInput,
   ToolControlWriteInput,
 } from '../repositories.js';
@@ -52,6 +60,8 @@ export class InMemoryControlPlaneStore implements TransactionalControlPlaneStore
   private settings = new Map<RuntimeSettingKey, RuntimeSettingRecord>();
   private dshScenarios = new Map<string, DshStandardScenarioRecord>();
   private dshScenarioFiles = new Map<string, DshScenarioFileContentRecord>();
+  private businessUnits = new Map<string, BusinessUnitRecord>();
+  private platformUsers = new Map<string, PlatformUserRecord>();
   private scenarioClock = 0;
   private audits: AuditRecord[] = [];
   private auditEvents: AuditEventRecord[] = [];
@@ -334,7 +344,7 @@ export class InMemoryControlPlaneStore implements TransactionalControlPlaneStore
         },
       },
       dshScenarios: {
-        listVisible: async (includeArchived, businessSystem) => Object.freeze(
+        listVisible: async (includeArchived, businessSystem, visibility) => Object.freeze(
           [...this.dshScenarios.values()]
             .filter((record) => record.status === 'PUBLISHED' || (includeArchived && record.status === 'ARCHIVED'))
             // MySQL matches the column with `=`, which is case-insensitive under the table's
@@ -342,6 +352,7 @@ export class InMemoryControlPlaneStore implements TransactionalControlPlaneStore
             // a filter production rejects.
             .filter((record) => businessSystem === undefined
               || record.businessSystem.toLocaleLowerCase('en-US') === businessSystem.toLocaleLowerCase('en-US'))
+            .filter((record) => visibility === undefined || matchesScope(record, visibility))
             .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.scenarioId.localeCompare(b.scenarioId)),
         ),
         listDeletedIds: async () => Object.freeze(
@@ -363,6 +374,9 @@ export class InMemoryControlPlaneStore implements TransactionalControlPlaneStore
             scenarioPayload: input.scenarioPayload,
             presetAttachments: Object.freeze([...input.presetAttachments]),
             status: input.status,
+            scopeMode: input.scope.scopeMode,
+            businessUnitApis: Object.freeze([...input.scope.businessUnitApis]),
+            allowedPlatformUserIds: Object.freeze([...input.scope.allowedPlatformUserIds]),
             createdByPlatformUid: input.createdByPlatformUid,
             createdByCrmUser: input.createdByCrmUser,
             updatedByPlatformUid: input.updatedByPlatformUid,
@@ -385,12 +399,27 @@ export class InMemoryControlPlaneStore implements TransactionalControlPlaneStore
             scenarioPayload: patch.scenarioPayload,
             presetAttachments: Object.freeze([...patch.presetAttachments]),
             status: patch.status,
+            scopeMode: patch.scope.scopeMode,
+            businessUnitApis: Object.freeze([...patch.scope.businessUnitApis]),
+            allowedPlatformUserIds: Object.freeze([...patch.scope.allowedPlatformUserIds]),
             updatedByPlatformUid: patch.updatedByPlatformUid,
             // Deterministic ordering for the fake store's list: each write advances the instant.
             updatedAt: this.nextScenarioInstant(),
           });
           this.dshScenarios.set(scenarioId, updated);
           return updated;
+        },
+        listScopes: async (scenarioIds) => {
+          const scopes = new Map<string, DshScenarioScopeInput>();
+          for (const record of this.dshScenarios.values()) {
+            if (scenarioIds !== undefined && !scenarioIds.includes(record.scenarioId)) continue;
+            scopes.set(record.scenarioId, Object.freeze({
+              scopeMode: record.scopeMode,
+              businessUnitApis: record.businessUnitApis,
+              allowedPlatformUserIds: record.allowedPlatformUserIds,
+            }));
+          }
+          return scopes;
         },
         listFiles: async (scenarioId) => Object.freeze(
           [...this.dshScenarioFiles.values()]
@@ -432,6 +461,100 @@ export class InMemoryControlPlaneStore implements TransactionalControlPlaneStore
             removed += 1;
           }
           return removed;
+        },
+      },
+      businessUnits: {
+        list: async (includeDisabled) => Object.freeze(
+          [...this.businessUnits.values()]
+            .filter((record) => includeDisabled || record.enabled)
+            .sort((a, b) => a.businessUnitApi.localeCompare(b.businessUnitApi)),
+        ),
+        getByApi: async (businessUnitApi) => this.businessUnits.get(businessUnitApi),
+        findExistingApis: async (businessUnitApis) => Object.freeze(
+          businessUnitApis.filter((api) => this.businessUnits.has(api)),
+        ),
+        create: async (input: BusinessUnitCreateInput) => {
+          if (this.businessUnits.has(input.businessUnitApi)) throw conflict();
+          const record: BusinessUnitRecord = Object.freeze({
+            ...input,
+            id: this.entityId(),
+            rowVersion: '1',
+            createdAt: TEST_TIME,
+            updatedAt: TEST_TIME,
+          });
+          this.businessUnits.set(record.businessUnitApi, record);
+          return record;
+        },
+        update: async (businessUnitApi, input: BusinessUnitUpdateInput) => {
+          const current = this.required(this.businessUnits.get(businessUnitApi), 'Business unit');
+          this.assertVersion(current.rowVersion, input.rowVersion);
+          const updated: BusinessUnitRecord = Object.freeze({
+            ...current,
+            label: input.label,
+            enabled: input.enabled,
+            remark: input.remark,
+            rowVersion: incrementVersion(current.rowVersion),
+            updatedAt: TEST_TIME,
+          });
+          this.businessUnits.set(businessUnitApi, updated);
+          return updated;
+        },
+        delete: async (businessUnitApi, rowVersion) => {
+          const current = this.required(this.businessUnits.get(businessUnitApi), 'Business unit');
+          this.assertVersion(current.rowVersion, rowVersion);
+          this.businessUnits.delete(businessUnitApi);
+        },
+        countScenarioReferences: async (businessUnitApi) => [...this.dshScenarios.values()]
+          .filter((record) => record.scopeMode === 'RESTRICTED' && record.businessUnitApis.includes(businessUnitApi))
+          .length,
+        countUserReferences: async (businessUnitApi) => [...this.platformUsers.values()]
+          .filter((record) => record.businessUnitApi === businessUnitApi).length,
+      },
+      platformUsers: {
+        list: async (options: PlatformUserListOptions) => {
+          const keyword = options.keyword?.trim().toLocaleLowerCase('en-US');
+          const records = [...this.platformUsers.values()]
+            .filter((record) => options.includeDisabled === true || record.enabled)
+            .filter((record) => options.businessUnitApi === undefined || record.businessUnitApi === options.businessUnitApi)
+            .filter((record) => !keyword
+              || record.platformUserId.toLocaleLowerCase('en-US').includes(keyword)
+              || record.userName.toLocaleLowerCase('en-US').includes(keyword)
+              || (record.remark ?? '').toLocaleLowerCase('en-US').includes(keyword))
+            .sort((a, b) => a.platformUserId.localeCompare(b.platformUserId));
+          return makeTotalPage(records, options);
+        },
+        getByPlatformUserId: async (platformUserId) => this.platformUsers.get(platformUserId),
+        create: async (input: PlatformUserCreateInput) => {
+          if (this.platformUsers.has(input.platformUserId)) throw conflict();
+          const record: PlatformUserRecord = Object.freeze({
+            ...input,
+            id: this.entityId(),
+            rowVersion: '1',
+            createdAt: TEST_TIME,
+            updatedAt: TEST_TIME,
+          });
+          this.platformUsers.set(record.platformUserId, record);
+          return record;
+        },
+        update: async (platformUserId, input: PlatformUserUpdateInput) => {
+          const current = this.required(this.platformUsers.get(platformUserId), 'Platform user');
+          this.assertVersion(current.rowVersion, input.rowVersion);
+          const updated: PlatformUserRecord = Object.freeze({
+            ...current,
+            userName: input.userName,
+            businessUnitApi: input.businessUnitApi,
+            enabled: input.enabled,
+            remark: input.remark,
+            rowVersion: incrementVersion(current.rowVersion),
+            updatedAt: TEST_TIME,
+          });
+          this.platformUsers.set(platformUserId, updated);
+          return updated;
+        },
+        delete: async (platformUserId, rowVersion) => {
+          const current = this.required(this.platformUsers.get(platformUserId), 'Platform user');
+          this.assertVersion(current.rowVersion, rowVersion);
+          this.platformUsers.delete(platformUserId);
         },
       },
       audits: {
@@ -508,6 +631,8 @@ export class InMemoryControlPlaneStore implements TransactionalControlPlaneStore
       settings: new Map(this.settings),
       dshScenarios: new Map(this.dshScenarios),
       dshScenarioFiles: new Map(this.dshScenarioFiles),
+      businessUnits: new Map(this.businessUnits),
+      platformUsers: new Map(this.platformUsers),
       scenarioClock: this.scenarioClock,
       audits: [...this.audits],
       auditEvents: [...this.auditEvents],
@@ -530,6 +655,8 @@ export class InMemoryControlPlaneStore implements TransactionalControlPlaneStore
       this.settings = snapshot.settings;
       this.dshScenarios = snapshot.dshScenarios;
       this.dshScenarioFiles = snapshot.dshScenarioFiles;
+      this.businessUnits = snapshot.businessUnits;
+      this.platformUsers = snapshot.platformUsers;
       this.scenarioClock = snapshot.scenarioClock;
       this.audits = snapshot.audits;
       this.auditEvents = snapshot.auditEvents;
@@ -841,4 +968,20 @@ function incrementVersion(value: string): string {
 
 function conflict(): ControlPlaneError {
   return new ControlPlaneError('MCP_CONTROL_PLANE_CONFLICT', 'The in-memory test entity already exists.');
+}
+
+/**
+ * Mirrors the SQL visibility predicate: `ALL`, or a matching business unit, or an explicit grant.
+ *
+ * The comparisons are exact and case-sensitive, which is what the MySQL columns do
+ * (`utf8mb4_0900_as_cs`), so a test cannot pass here on a near-miss that production rejects.
+ */
+function matchesScope(
+  record: DshStandardScenarioRecord,
+  visibility: Readonly<{ businessUnitApi: string | null; platformUserId: string | null }>,
+): boolean {
+  if (record.scopeMode === 'ALL') return true;
+  if (visibility.businessUnitApi !== null && record.businessUnitApis.includes(visibility.businessUnitApi)) return true;
+  if (visibility.platformUserId === null) return false;
+  return record.allowedPlatformUserIds.includes(visibility.platformUserId);
 }

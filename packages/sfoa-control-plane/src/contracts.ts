@@ -154,6 +154,71 @@ export const DSH_SCENARIO_STATUSES = ['PUBLISHED', 'ARCHIVED', 'DELETED'] as con
 export type DshScenarioStatus = (typeof DSH_SCENARIO_STATUSES)[number];
 
 /**
+ * DSH-02: who may see a published scenario.
+ *
+ * `ALL` is the company-wide default and is what every scenario published before this feature
+ * carries. `RESTRICTED` resolves to the union of its business units and its explicit allow-list;
+ * there is deliberately no deny-list, because a person who matches nothing simply does not see the
+ * scenario and never has to be enumerated to be excluded.
+ */
+export const DSH_SCENARIO_SCOPE_MODES = ['ALL', 'RESTRICTED'] as const;
+export type DshScenarioScopeMode = (typeof DSH_SCENARIO_SCOPE_MODES)[number];
+
+/** A scenario's visibility scope, mirrored into `scenarioPayload` for the plugin's `pick()`. */
+export type DshScenarioScope = Readonly<{
+  scopeMode: DshScenarioScopeMode;
+  /** Business-unit API codes; matched exactly against the caller's own `businessUnitApi`. */
+  businessUnitApis: readonly string[];
+  /** Additional per-person grants; matched against the caller's platform user id. */
+  allowedPlatformUserIds: readonly string[];
+}>;
+
+/**
+ * A business unit is master data, not a free-text tag.
+ *
+ * `businessUnitApi` is the only value any decision compares; `label` is presentation and may be
+ * renamed at will without moving access. That split is why an operator can fix a typo in a display
+ * name without re-checking every scenario grant.
+ */
+export type BusinessUnitRecord = Readonly<{
+  id: string;
+  businessUnitApi: string;
+  label: string;
+  enabled: boolean;
+  remark: string | null;
+  rowVersion: string;
+  createdAt: string;
+  updatedAt: string;
+}>;
+
+export const PLATFORM_USER_SOURCES = ['MANUAL', 'ROUTE_AUTO', 'ROUTE_BACKFILL'] as const;
+export type PlatformUserSource = (typeof PLATFORM_USER_SOURCES)[number];
+
+/**
+ * The platform-user registry (DSH-02).
+ *
+ * This row answers "who is this person, which business unit, may they use the platform at all". It
+ * is a superset of `IdentityRouteRecord`: a Salesforce user has both, a non-Salesforce user has only
+ * this one and no route, credential or CRM account. Neither row grants anything on behalf of the
+ * other — `businessUnitApi` decides scenario visibility, the route decides MCP tool execution.
+ *
+ * `businessUnitApi: null` means registered but not yet classified, and such a user sees only
+ * always-visible scenarios. It is never treated as "belongs to every business unit".
+ */
+export type PlatformUserRecord = Readonly<{
+  id: string;
+  platformUserId: string;
+  userName: string;
+  businessUnitApi: string | null;
+  enabled: boolean;
+  source: PlatformUserSource;
+  remark: string | null;
+  rowVersion: string;
+  createdAt: string;
+  updatedAt: string;
+}>;
+
+/**
  * The marker every standard scenario carries inside `scenarioPayload`. The server writes it on
  * create and re-asserts it on every edit, so a client cannot turn a company standard into an
  * editable local scenario by sending a different payload.
@@ -196,6 +261,19 @@ export type DshStandardScenarioRecord = Readonly<{
   scenarioPayload: unknown;
   presetAttachments: readonly DshScenarioAttachmentMeta[];
   status: DshScenarioStatus;
+  /**
+   * DSH-02 visibility. Kept on the record (not only in the payload) because every list read filters
+   * on it in SQL; `scopeMode === 'ALL'` short-circuits without touching either grant table.
+   */
+  scopeMode: DshScenarioScopeMode;
+  /** Business units this scenario is granted to. Empty for `ALL`, and allowed to be empty only when
+   * `allowedPlatformUserIds` is non-empty — a RESTRICTED scenario with no grant is unreachable. */
+  businessUnitApis: readonly string[];
+  /**
+   * Explicit per-person grants. Only an administrator sees this list; the plugin-facing serialiser
+   * blanks it so one user's employee id is never disclosed to another.
+   */
+  allowedPlatformUserIds: readonly string[];
   createdByPlatformUid: string;
   createdByCrmUser: string | null;
   updatedByPlatformUid: string;

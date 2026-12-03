@@ -20,6 +20,8 @@ test('ADR-0034 every module grants at least one endpoint', () => {
     dashboard: ['GET', '/dashboard'],
     'identity-routes': ['GET', '/routes'],
     'standard-scenarios': ['GET', '/dsh/scenarios'],
+    'business-units': ['GET', '/business-units'],
+    'platform-users': ['GET', '/platform-users'],
     'tool-governance': ['GET', '/tools'],
     'dml-policies': ['GET', '/dml-policies'],
     diagnostic: ['GET', '/diagnostic'],
@@ -58,6 +60,22 @@ test('ADR-0034 only the shared read-only closures reach outside their own module
   assert.deepEqual(granted('/diagnostic', 'GET'), ['diagnostic']);
   assert.deepEqual(granted('/diagnostic', 'PUT'), ['diagnostic']);
   assert.deepEqual(granted('/routes', 'POST'), ['identity-routes']);
+});
+
+test('ADR-0034 / DSH-02 the scope editor can read the vocabularies but not write them', () => {
+  // The standard-scenario page needs the unit list and a user picker to render the scope editor.
+  assert.deepEqual(granted('/business-units', 'GET'), ['standard-scenarios', 'business-units']);
+  assert.deepEqual(granted('/platform-users', 'GET'), ['standard-scenarios', 'platform-users']);
+  // Granting the read closure must not widen into the owning modules.
+  assert.deepEqual(granted('/business-units', 'POST'), ['business-units']);
+  assert.deepEqual(granted('/business-units/ACME', 'PUT'), ['business-units']);
+  assert.deepEqual(granted('/business-units/ACME', 'DELETE'), ['business-units']);
+  assert.deepEqual(granted('/platform-users', 'POST'), ['platform-users']);
+  assert.deepEqual(granted('/platform-users/import', 'POST'), ['platform-users']);
+  assert.deepEqual(granted('/platform-users/P-1', 'PUT'), ['platform-users']);
+  assert.deepEqual(granted('/platform-users/P-1', 'DELETE'), ['platform-users']);
+  // `import` is a literal endpoint, so it must not be read as a platform-user id.
+  assert.deepEqual(granted('/platform-users/import', 'GET'), []);
 });
 
 test('ADR-0034 an endpoint owned by no module is denied rather than left to the router', () => {

@@ -403,6 +403,8 @@ if (!setup) {
       '017_attachment_attempt_lifecycle',
       '018_dsh_standard_scenarios',
       '019_dsh_scenario_business_system',
+      '020_business_units_platform_users',
+      '021_dsh_scenario_scope',
     ]);
     assert.ok(migrations.every((entry) => entry.state === 'APPLIED'));
   });
@@ -429,6 +431,8 @@ if (!setup) {
       '017_attachment_attempt_lifecycle',
       '018_dsh_standard_scenarios',
         '019_dsh_scenario_business_system',
+        '020_business_units_platform_users',
+        '021_dsh_scenario_scope',
       ]);
       assert.ok(migrations.every((entry) => entry.state === 'APPLIED'));
     });
@@ -445,7 +449,7 @@ if (!setup) {
         .where('correlation_id', '=', 'legacy-p6-audit').executeTakeFirstOrThrow();
 
       const migrations = await migrateDatabase(database);
-      assert.equal(migrations.at(-1)?.version, '019_dsh_scenario_business_system');
+      assert.equal(migrations.at(-1)?.version, '021_dsh_scenario_scope');
       const repository = new MySqlAuditRepository(database);
       const legacy = await repository.getById(String(legacyId.id));
       assert.ok(legacy);

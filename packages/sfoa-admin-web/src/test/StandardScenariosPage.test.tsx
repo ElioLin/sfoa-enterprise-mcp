@@ -25,6 +25,10 @@ function scenario(overrides: Readonly<Record<string, unknown>> = {}) {
       downloadUrl: '/api/dsh/scenarios/account-review/attachments/att_aaa',
     }],
     status: 'PUBLISHED',
+    // DSH-02: the server always returns the scope columns, so the fixture does too.
+    scopeMode: 'ALL',
+    businessUnitApis: [],
+    allowedPlatformUserIds: [],
     createdByPlatformUid: 'platform-manager',
     createdByCrmUser: 'manager@example.invalid',
     updatedByPlatformUid: 'platform-manager',
@@ -73,6 +77,7 @@ describe('DSH standard-scenario console page', () => {
     expect(within(card).getByText('季度回顾模板.txt')).toBeInTheDocument();
     expect(within(card).getByText('platform-manager')).toBeInTheDocument();
     expect(within(card).getByText('已上架')).toBeInTheDocument();
+    expect(within(card).getByText('全员可见')).toBeInTheDocument();
 
     await user.click(within(card).getByRole('button', { name: '下架 客户年度回顾' }));
 

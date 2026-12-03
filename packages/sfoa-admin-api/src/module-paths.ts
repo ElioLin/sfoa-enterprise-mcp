@@ -9,8 +9,8 @@ import { ADMIN_API_PREFIX, type AdminModuleId } from '@sfoa/control-plane';
  * default-deny: an endpoint added to the router without an entry here stays unreachable for
  * every scoped account, and only the bootstrap Admin (`fullAccess`) reaches it.
  *
- * Two modules deliberately repeat endpoints owned by another module, because the page they
- * render does not work without them. Both are read-only reads of configuration, never a way to
+ * Three modules deliberately repeat endpoints owned by another module, because the page they
+ * render does not work without them. All are read-only reads of configuration, never a way to
  * write outside the module:
  *  - `identity-routes` also reads `GET /system/settings` for the `adminDefaultPageSize` runtime
  *    setting that drives its pagination.
@@ -18,6 +18,10 @@ import { ADMIN_API_PREFIX, type AdminModuleId } from '@sfoa/control-plane';
  *    `GET /dml-policies/:id/managed-fields`; the instruction generator renders the live Tool
  *    catalog, the DML policies and their managed-field rules. The write counterparts of those
  *    endpoints stay in `tool-governance` and `dml-policies`.
+ *  - `standard-scenarios` (DSH-02) also reads `GET /business-units` and `GET /platform-users`, the
+ *    two vocabularies its visibility-scope editor selects from. Creating a unit or a person still
+ *    requires `business-units` / `platform-users`, so the method in the pattern keeps the read
+ *    grant from implying the write.
  *
  * `PUT /system/settings/:key` is owned by both `system` and `ui-context` because both pages
  * write runtime settings; the `:key` itself is still validated against
@@ -64,6 +68,28 @@ const MODULE_ENDPOINTS: Readonly<Record<AdminModuleId, readonly ModuleEndpoint[]
     endpoint('POST', '/dsh/scenarios/:scenarioId/attachments'),
     endpoint('GET', '/dsh/scenarios/:scenarioId/attachments/:attachmentId'),
     endpoint('DELETE', '/dsh/scenarios/:scenarioId/attachments/:attachmentId'),
+    // DSH-02: the scope editor needs the business-unit vocabulary and a user picker. Both are
+    // reads only — creating a unit or a profile still requires its own module.
+    endpoint('GET', '/business-units'),
+    endpoint('GET', '/platform-users'),
+  ]),
+  'business-units': Object.freeze([
+    endpoint('GET', '/business-units'),
+    endpoint('POST', '/business-units'),
+    endpoint('PUT', '/business-units/:businessUnitApi'),
+    endpoint('DELETE', '/business-units/:businessUnitApi'),
+  ]),
+  /**
+   * DSH-02: the platform-user registry. Deliberately its own module rather than a section of
+   * `identity-routes`: a non-Salesforce user has a profile and no route at all, so filing them under
+   * the route page would imply a binding that must not exist.
+   */
+  'platform-users': Object.freeze([
+    endpoint('GET', '/platform-users'),
+    endpoint('POST', '/platform-users'),
+    endpoint('POST', '/platform-users/import'),
+    endpoint('PUT', '/platform-users/:platformUserId'),
+    endpoint('DELETE', '/platform-users/:platformUserId'),
   ]),
   'tool-governance': Object.freeze([
     endpoint('GET', '/tools'),
