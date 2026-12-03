@@ -4,6 +4,25 @@
 
 ---
 
+## 2026-12-03 22:03 `50f96e1` 增量发布到 203（平台用户检索端点）
+
+只新增一个只读端点 `GET /api/dsh/platform-users?q=`，供 DSH 插件白名单选择器使用；无 schema 变化、无需迁移。
+
+| 项 | 记录 |
+| --- | --- |
+| 提交 | `50f96e1` `feat(dsh): add a manager-only platform-user lookup for the scope picker`（6 文件） |
+| 归档 | `sfoa-app-50f96e1.tar.gz`，4,626,125 B，sha256 `5493312178928a43fbc3d77cb885bc683d3251b59a23060eb1d98e7de560e362`，1779 条目 / 1514 文件；本机与服务器哈希一致，无 `.env.local` / 私钥 |
+| 备份 | `backup/sfoa-app-pre-50f96e1-20261203T220142.tar.gz`（9,432,163 B），排除 `node_modules` / `dist` / `.temp` / `projects` / `.workbuddy` / `.codegraph` |
+| 同步 | 解到 `staging-50f96e1`（1514 文件）→ `rsync -a --omit-dir-times --no-perms`（**不带 `--delete`**）覆盖 `app/`；`app/.env.local` 前后 sha256 均为 `5dc8c8d8…2136` |
+| 构建 | `@sfoa/control-plane` 4.3s、`@sfoa/mcp-server` 8.3s、`@sfoa/admin-api` 4.1s、`@sfoa/admin-web` 6.6s，全部通过 |
+| 迁移 | 无需：020/021 仍在台账，启动校验通过，两个服务 `NRestarts=0` |
+| 服务 | `sfoa-mcp-server` PID `4085139` → **4087893**；`sfoa-admin-api` `4085221` → **4087947**；nginx、openclaw-gateway 未重启 |
+| 健康 | `/health` 200、`/admin/api/ready` 200、nginx `:9000` 200；等待 20s 后 PID 与 `NRestarts` 均未变化 |
+| 新端点 | 匿名 `GET /api/dsh/platform-users?q=test` → `403 DSH_SCENARIO_PERMISSION_DENIED`（含 correlationId）；`/api/dsh/business-units` 仍 200；`dist/dsh/dsh-scenario-router.js` 命中 `platform-users` 1 处 |
+| 回滚 | 恢复 `backup/sfoa-app-pre-50f96e1-*.tar.gz` 到 `app/` → 重建四包 → `systemctl restart sfoa-mcp-server sfoa-admin-api`；无 DB 变更 |
+
+---
+
 ## 2026-12-03 DSH-02 事业体可见范围发布到 203（`157e424`）
 
 首个带**新表与新列**的 DSH 发布：`020_business_units_platform_users`（两张名册 + 路由回填）、`021_dsh_scenario_scope`（`scope_mode` + 两张授权表），外加控制面/后台新增的两个模块与场景范围编辑器。因为改动跨 schema，"先迁移再启动"是这次与以往内容型发布最大的不同——**运行时只校验迁移，不会自动应用**：先起的 `sfoa-mcp-server` 以 `Required migration 020_business_units_platform_users is missing or has a checksum mismatch` fail-closed 退出，`db:migrate` 之后才正常起来。
