@@ -982,6 +982,64 @@ test('DSH-02 business units: authenticated vocabulary, anonymous empty list, dis
   assert.deepEqual(anonymous.businessUnits, []);
 });
 
+test('DSH-02 platform-user lookup: manager-only, keyword-filtered, disabled excluded, bounded', async (context) => {
+  const harness = await startHarness();
+  context.after(() => harness.server.close());
+  await harness.store.repositories.businessUnits.create({
+    businessUnitApi: 'BU_A', label: '事业体A', enabled: true, remark: null,
+  });
+  const users = harness.store.repositories.platformUsers;
+  await users.create({
+    platformUserId: 'P1001', userName: '张三', businessUnitApi: 'BU_A',
+    enabled: true, source: 'MANUAL', remark: null,
+  });
+  await users.create({
+    platformUserId: 'P1002', userName: '李四', businessUnitApi: null,
+    enabled: false, source: 'MANUAL', remark: null,
+  });
+
+  const read = async (query: string, token?: string) =>
+    jsonRequest(harness.root, `/platform-users${query}`, token ? { token } : {});
+
+  // The picker resolves by display name and by the exact identifier it will write into the grant.
+  for (const query of ['?q=' + encodeURIComponent('张三'), '?q=P1001']) {
+    const response = await read(query, 'buntu-manager');
+    assert.equal(response.status, 200);
+    const body = await response.json() as Readonly<{
+      auth: Readonly<{ canManageStandardScenario: boolean }>;
+      platformUsers: readonly Readonly<{
+        platformUserId: string; userName: string; businessUnitApi: string | null; businessUnitLabel: string | null;
+      }>[];
+    }>;
+    assert.equal(body.auth.canManageStandardScenario, true);
+    assert.deepEqual(body.platformUsers, [{
+      platformUserId: 'P1001', userName: '张三', businessUnitApi: 'BU_A', businessUnitLabel: '事业体A',
+    }]);
+  }
+
+  // A disabled profile cannot authenticate and would never see the scenario, so it is not offered.
+  assert.deepEqual(
+    (await (await read('?q=P1002', 'buntu-manager')).json() as Readonly<{ platformUsers: unknown[] }>).platformUsers,
+    [],
+  );
+  // An empty query is deliberately not a directory export.
+  assert.deepEqual(
+    (await (await read('?q=', 'buntu-manager')).json() as Readonly<{ platformUsers: unknown[] }>).platformUsers,
+    [],
+  );
+
+  const denied = await read('?q=P1', 'buntu-normal');
+  assert.equal(denied.status, 403);
+  assert.equal((await denied.json() as Readonly<{ error: Readonly<{ code: string }> }>).error.code,
+    'DSH_SCENARIO_PERMISSION_DENIED');
+  assert.equal((await read('?q=P1')).status, 403);
+
+  const tooLong = await read(`?q=${'x'.repeat(129)}`, 'buntu-manager');
+  assert.equal(tooLong.status, 400);
+  assert.equal((await tooLong.json() as Readonly<{ error: Readonly<{ code: string }> }>).error.code,
+    'DSH_SCENARIO_INPUT_INVALID');
+});
+
 function sha256(value: Buffer): string {
   return createHash('sha256').update(value).digest('hex');
 }

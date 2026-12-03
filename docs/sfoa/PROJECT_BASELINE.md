@@ -185,7 +185,10 @@ matching key and whose `label` can be renamed without moving a grant. `authentic
 `route.enabled AND can_manage_dsh_scenarios`, so a Salesforce-free colleague is a legitimate reader
 and never a writer. Scope is the Admin API DSH surface, the control-plane schema, and two new Console
 modules (用户与事业体, 事业体管理): no MCP account routing, Tool, Provider, DML governance or Audit
-fail-open semantic changes, and revoking visibility never becomes a plugin cleanup instruction. See
+fail-open semantic changes, and revoking visibility never becomes a plugin cleanup instruction. Two
+read-only plugin vocabularies back the scope editor: `/api/dsh/business-units` (any authenticated
+caller) and `/api/dsh/platform-users?q=` (managers only, bounded lookup, never a directory export).
+See
 [ADR-0037](adr/ADR-0037-standard-scenario-visibility-by-business-unit.md) and
 [the scenario client contract](DSH_STANDARD_SCENARIOS_API.md) §1.4 / §5.7 / §9.
 

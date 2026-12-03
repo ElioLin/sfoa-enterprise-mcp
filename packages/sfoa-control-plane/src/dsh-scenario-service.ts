@@ -112,6 +112,18 @@ export function isDshScenarioVisibleTo(
 export type DshBusinessUnitOption = Readonly<{ api: string; label: string }>;
 
 /**
+ * A registered person as the plugin's "name someone individually" picker needs them.
+ * Only the stable identifier is written into the grant; name and business unit are display
+ * context so an operator does not paste an id they cannot recognise.
+ */
+export type DshPlatformUserOption = Readonly<{
+  platformUserId: string;
+  userName: string;
+  businessUnitApi: string | null;
+  businessUnitLabel: string | null;
+}>;
+
+/**
  * Resolves a request scope against the scope already stored.
  *
  * Omitting the whole block keeps the current scope. Omitting one list while naming the other keeps
@@ -359,6 +371,33 @@ export class DshScenarioService {
     return Object.freeze(units.map((unit) => Object.freeze({
       api: unit.businessUnitApi,
       label: unit.label,
+    })));
+  }
+
+  /**
+   * Enabled platform users for the plugin's allow-list picker.
+   *
+   * Deliberately a lookup, not a grant: the whitelist itself accepts ids that are not registered
+   * yet (share before someone has a profile). Disabled profiles are omitted because they cannot
+   * authenticate and would therefore never see the scenario, but they stay in the registry.
+   * The caller is bounded to a small result set — this is a picker, not a directory export.
+   */
+  public async listPlatformUserOptions(keyword: string, limit: number): Promise<readonly DshPlatformUserOption[]> {
+    const [users, units] = await Promise.all([
+      this.store.repositories.platformUsers.list({
+        limit,
+        offset: 0,
+        keyword,
+        includeDisabled: false,
+      }),
+      this.store.repositories.businessUnits.list(false),
+    ]);
+    const labels = new Map(units.map((unit) => [unit.businessUnitApi, unit.label]));
+    return Object.freeze(users.items.map((user) => Object.freeze({
+      platformUserId: user.platformUserId,
+      userName: user.userName,
+      businessUnitApi: user.businessUnitApi,
+      businessUnitLabel: user.businessUnitApi === null ? null : labels.get(user.businessUnitApi) ?? null,
     })));
   }
 

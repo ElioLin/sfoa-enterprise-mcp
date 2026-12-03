@@ -12,6 +12,7 @@ import {
   type DshAttachmentMutationResponse,
   type DshBusinessUnitOption,
   type DshDeletedScenarioResponse,
+  type DshPlatformUserOption,
   type DshScenarioListResponse,
   type DshScenarioResponse,
   type DshScenarioService,
@@ -49,6 +50,10 @@ export const DSH_API_PREFIX = '/api/dsh';
 export const DSH_PERMISSION_SEGMENT = 'permission';
 /** The business-unit vocabulary a plugin reads instead of hard-coding its own list. */
 export const DSH_BUSINESS_UNITS_SEGMENT = 'business-units';
+/** Manager-only roster lookup for the allow-list picker; a lookup, never a directory export. */
+export const DSH_PLATFORM_USERS_SEGMENT = 'platform-users';
+const DSH_PLATFORM_USER_QUERY_MAX = 128;
+const DSH_PLATFORM_USER_LOOKUP_LIMIT = 50;
 
 const MAX_JSON_BODY_BYTES = 1_048_576;
 const MAX_MULTIPART_OVERHEAD_BYTES = 65_536;
@@ -119,6 +124,9 @@ export async function handleDshScenarioRequest(options: DshScenarioRouterOptions
         return;
       case 'BUSINESS_UNITS':
         await handleBusinessUnits(options, resolution);
+        return;
+      case 'PLATFORM_USERS':
+        await handlePlatformUsers(options, resolution);
         return;
       case 'SCENARIO':
         if (request.method === 'PUT') {
@@ -218,6 +226,38 @@ async function handleBusinessUnits(
     ? await options.service.listBusinessUnits()
     : Object.freeze([]);
   writeJson(options.response, 200, Object.freeze({ auth: resolution.auth, businessUnits }));
+}
+
+/**
+ * Manager-only lookup for the allow-list picker. Unlike the business-unit vocabulary this one is
+ * access-controlled: a non-manager has no reason to enumerate the roster, and DSH-02 deliberately
+ * withholds individual grants from non-managers. It stays a bounded lookup — the plugin can still
+ * type an unregistered id, because granting someone before their profile exists is supported.
+ */
+async function handlePlatformUsers(
+  options: DshScenarioRouterOptions,
+  resolution: DshActorResolution,
+): Promise<void> {
+  if (!resolution.auth.canManageStandardScenario) {
+    throw new DshHttpError(
+      'DSH_SCENARIO_PERMISSION_DENIED',
+      'This account is not permitted to manage DSH standard scenarios.',
+      403,
+    );
+  }
+  const rawQuery = options.url.searchParams.get('q') ?? '';
+  const keyword = rawQuery.trim();
+  if (keyword.length > DSH_PLATFORM_USER_QUERY_MAX) {
+    throw new DshHttpError(
+      'DSH_SCENARIO_INPUT_INVALID',
+      `Query must be at most ${DSH_PLATFORM_USER_QUERY_MAX} characters.`,
+      400,
+    );
+  }
+  const platformUsers: readonly DshPlatformUserOption[] = keyword === ''
+    ? Object.freeze([])
+    : await options.service.listPlatformUserOptions(keyword, DSH_PLATFORM_USER_LOOKUP_LIMIT);
+  writeJson(options.response, 200, Object.freeze({ auth: resolution.auth, platformUsers }));
 }
 
 async function handleCreate(
@@ -382,6 +422,7 @@ type DshRoute =
   | Readonly<{ kind: 'COLLECTION' }>
   | Readonly<{ kind: 'PERMISSION' }>
   | Readonly<{ kind: 'BUSINESS_UNITS' }>
+  | Readonly<{ kind: 'PLATFORM_USERS' }>
   | Readonly<{ kind: 'SCENARIO'; scenarioId: string }>
   | Readonly<{ kind: 'UPLOAD'; scenarioId: string }>
   | Readonly<{ kind: 'ATTACHMENT'; scenarioId: string; attachmentId: string }>;
@@ -390,6 +431,7 @@ function matchDshRoute(pathname: string): DshRoute {
   if (!isDshApiPath(pathname)) throw notFound();
   const rest = pathname.slice(DSH_API_PREFIX.length).replace(/^\/+/u, '').replace(/\/+$/u, '');
   if (rest === DSH_BUSINESS_UNITS_SEGMENT) return Object.freeze({ kind: 'BUSINESS_UNITS' });
+  if (rest === DSH_PLATFORM_USERS_SEGMENT) return Object.freeze({ kind: 'PLATFORM_USERS' });
   if (rest !== 'scenarios' && !rest.startsWith('scenarios/')) throw notFound();
   const parts = rest.split('/').map(decodePathSegment);
   if (parts[0] !== 'scenarios') throw notFound();
@@ -415,7 +457,7 @@ function matchDshRoute(pathname: string): DshRoute {
 function assertMethodAllowed(route: DshRoute, method: string | undefined): void {
   const allowed: readonly string[] = route.kind === 'COLLECTION'
     ? ['GET', 'POST']
-    : route.kind === 'PERMISSION' || route.kind === 'BUSINESS_UNITS'
+    : route.kind === 'PERMISSION' || route.kind === 'BUSINESS_UNITS' || route.kind === 'PLATFORM_USERS'
       ? ['GET']
       : route.kind === 'UPLOAD'
           ? ['POST']

@@ -133,6 +133,7 @@ RESTRICTED 是**并集，没有黑名单**：命中任一条件即可见。
 | GET | `/api/dsh/scenarios` | 无需 | 全量同步：**当前调用者可见的**场景 + 已删除场景 ID（见 §1.4） |
 | GET | `/api/dsh/scenarios/permission` | 无需 | 权限快速预检 |
 | GET | `/api/dsh/business-units` | 需认证 | 事业体词表，供插件的「发给哪个事业体」选择器使用（DSH-02） |
+| GET | `/api/dsh/platform-users?q=` | 可管理 | 平台用户编号检索，供「指定用户」白名单选择器使用（DSH-02.1）；非管理者 403 |
 | POST | `/api/dsh/scenarios` | 可管理 | 新建标准场景（同 ID 则走编辑升版） |
 | PUT | `/api/dsh/scenarios/{scenarioId}` | 可管理 | 编辑标准场景（强制升版） |
 | DELETE | `/api/dsh/scenarios/{scenarioId}` | 可管理 | 软删除（返回墓碑） |
@@ -232,6 +233,25 @@ Query：
 - 只返回 `enabled = 1` 的事业体，按 API 排序；停用的不出现（不能作为新授权）。
 - **未认证返回 `200` + 空数组**，而不是 `403`：这是个下拉选择器，为它整体报错会让一个本来正常的界面报错。`auth` 块说明为什么是空的。
 - 该接口只读，不提供任何写能力；维护事业体在后台「事业体管理」页（§7）。
+
+### 平台用户检索 `GET /api/dsh/platform-users?q=`（DSH-02.1）
+
+插件「指定范围 → 指定用户」的选择器不内置通讯录，按编号或姓名从这里查：
+
+```json
+{
+  "auth": { "...": "同上" },
+  "platformUsers": [
+    { "platformUserId": "10086", "userName": "张三", "businessUnitApi": "SALES_EAST", "businessUnitLabel": "华东销售事业体" }
+  ]
+}
+```
+
+- **仅管理者可用**（`auth.canManageStandardScenario === true`）；非管理者与未认证调用均返回 `403 DSH_SCENARIO_PERMISSION_DENIED`。普通用户不该能枚举名册，DSH-02 也已明确不把他们被单独点名的信息下发。
+- `q` 先 trim，最长 128 字符，超长 `400 DSH_SCENARIO_INPUT_INVALID`；**空 `q` 返回空数组**而不是整份名册——这是有界检索，不是导出接口。
+- 最多返回 50 条，按平台用户编号排序；只返回 `enabled = 1` 的档案，停用的不会被选中（它无法认证，也就永远看不到场景）。
+- 这里查不到的人**仍然可以填进白名单**（§5.7 不校验存在性，支持"先授权、后建档"）。插件必须允许手工输入编号，不能把这个下拉当作硬校验。
+- 只读；档案维护在后台「用户与事业体」页（§7）。
 
 ### 业务系统（`businessSystem`，DSH-01.1）
 
