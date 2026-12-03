@@ -4,6 +4,28 @@
 
 ---
 
+## 2026-12-03 DSH-02 事业体可见范围发布到 203（`157e424`）
+
+首个带**新表与新列**的 DSH 发布：`020_business_units_platform_users`（两张名册 + 路由回填）、`021_dsh_scenario_scope`（`scope_mode` + 两张授权表），外加控制面/后台新增的两个模块与场景范围编辑器。因为改动跨 schema，"先迁移再启动"是这次与以往内容型发布最大的不同——**运行时只校验迁移，不会自动应用**：先起的 `sfoa-mcp-server` 以 `Required migration 020_business_units_platform_users is missing or has a checksum mismatch` fail-closed 退出，`db:migrate` 之后才正常起来。
+
+| 项 | 记录 |
+| --- | --- |
+| 提交 | `157e424` `feat(dsh): scope standard scenarios by business unit and add a Salesforce-free roster`（38 文件）；同分支另有 `4333b0e` `fix(skills): retry a failed git launch in the delivery gate`（8 文件，只影响 Skill 工具链） |
+| 归档 | `sfoa-app-157e424.tar.gz`，4,622,223 B，sha256 `be7a6777d064fd47c457e0b00f2fcac0c2e6bff9606fbeec35392a9d21d33fc4`，`git -c core.autocrlf=false -c core.eol=lf archive --format=tar.gz`，1779 条目 / 1514 文件；本机与服务器 `sha256sum` 一致；归档内 `.env.local` / `private.pem` 命中数 0 |
+| 备份 | `backup/sfoa-app-pre-157e424-20261203T155857.tar.gz`（9,371,821 B），排除 `node_modules` / `dist` / `.temp` / `projects` / `.workbuddy` / `.codegraph` |
+| 同步 | 解到 `staging-157e424`（1514 文件）→ `rsync -a --omit-dir-times --no-perms`（**不带 `--delete`**）覆盖 `app/`；`app/.env.local` 前后 sha256 均为 `5dc8c8d8…2136`，未被触碰 |
+| 迁移 | `yarn workspace @sfoa/control-plane db:migrate`：`020_business_units_platform_users` APPLIED `2026-12-03T16:00:43.105Z`（`9e8e0f38…`）、`021_dsh_scenario_scope` APPLIED `2026-12-03T16:00:43.293Z`（`4a33c366…`），与本机文件哈希逐一相同 |
+| 构建 | `@sfoa/control-plane` 4.4s、`@sfoa/mcp-server` 8.4s、`@sfoa/admin-api` 4.1s、`@sfoa/admin-web` 6.8s（仅既有的 chunk >500 kB 提示） |
+| 服务 | `sfoa-mcp-server` PID `3973050` → **4085139**（active since 16:01:13）；`sfoa-admin-api` PID `3973035` → **4085221**；`nginx`、`openclaw-gateway` 未重启。`NRestarts=5` 全部来自 `db:migrate` 之前的那次 fail-closed 启动尝试，等待 20s 后计数与 PID 均未变化，近 3 分钟 `ERROR` 计数 0 |
+| 健康检查 | `/health` 200（`status UP`、`auditPersistence UP`、`failureCount 0`、`queueDepth 0`）、`/admin/api/ready` 200（`databaseVersion 8.4.5`）、nginx `:9000` 200 |
+| 数据校验 | 迁移后：`sfoa_identity_route` 10 条 → `sfoa_platform_user` 10 条且 `source` 全部 `ROUTE_BACKFILL`；`sfoa_business_unit` 0 条（新名册，尚未建档）；`crm_dsh_standard_scenarios` 10 条全部 `scope_mode='ALL'`，即上线未改变任何人的可见集合 |
+| 端点校验 | `/api/dsh/scenarios` 200，响应 `auth` 已含新字段 `businessUnitApi` / `businessUnitLabel`；`/api/dsh/business-units` 200 且 `businessUnits: []`；控制台侧 `/admin/api/business-units`、`/admin/api/platform-users`、`/admin/api/dsh/scenarios` 无会话均 401（路由已挂载、鉴权生效） |
+| 前端产物 | `packages/sfoa-admin-web/dist/assets` 命中「用户与事业体」4 处、「事业体管理」3 处、「全员可见」2 处，证明 nginx 直接服务的就是本次构建（无需重启 nginx） |
+| 未做 | 真实 DSH 插件联调（插件侧尚未支持"新建标准场景时选事业体"）；控制台登录后的人工点选验收；企微 UAT |
+| 回滚 | 恢复 `backup/sfoa-app-pre-157e424-*.tar.gz` 到 `app/` → 重建四包 → `systemctl restart sfoa-mcp-server sfoa-admin-api`。schema 回滚**非对称**：`021` 需 `DROP TABLE crm_dsh_scenario_users, crm_dsh_scenario_business_units` + `ALTER TABLE crm_dsh_standard_scenarios DROP COLUMN scope_mode`；`020` 需 `DROP TABLE sfoa_platform_user, sfoa_business_unit`，并 `DELETE FROM sfoa_schema_migration WHERE version LIKE '02%'`。两张新表若已产生业务数据（事业体、手工建档用户），回滚即丢失，故只在新表仍为空时执行 |
+
+---
+
 ## 2026-11-24 CREATE 确认单（Hard Rule 52）+ 中文名变更发布到 203（`a605e78`）
 
 内容型更新 + 一个前端渲染器改动：Skill 1.17.0 新增 Hard Rule 52（CREATE 前完整字段赋值确认单）、`crm-record-change` 中文名改为「CRM 单据创建与修改」、`crm-core` 一句教义对齐；代码侧只有 `packages/sfoa-agent-playbook/src/renderer.ts` 的企微角色设定模板新增一条规则。slug 与 `openclaw.json` 均未变，**没有重建/重启 MCP 与 Admin API**：`sfoa-mcp-server` 全程 `PID=3973050`、`sfoa-admin-api` `PID=3973035`、`nginx` `PID=1267856`、`openclaw-gateway` `PID=3904712` 均未动。
