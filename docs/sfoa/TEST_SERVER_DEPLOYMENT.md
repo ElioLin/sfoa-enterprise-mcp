@@ -4,6 +4,27 @@
 
 ---
 
+## 2026-12-07 13:26 `98dbc72` 增量发布到 203（DSH 平台用户自助登记）
+
+只新增一个写端点 `POST /api/dsh/platform-users/register`，并把 `sfoa_platform_user.source` 的 CHECK 放宽到 `SELF_REGISTERED`（迁移 `022`）；无新表、无列宽变化、无回填，也不在任何 GET 路径写库。
+
+| 项 | 记录 |
+| --- | --- |
+| 提交 | `98dbc72` `feat(dsh): self-register platform users on first standard-scenario access`（19 文件） |
+| 归档 | `sfoa-app-98dbc72.tar.gz`，4,641,962 B，sha256 `6dc854b4337f3e7a2e791b457f5db0ef95a9f095c298987fc2a10889f65a98cb`，`git -c core.autocrlf=false -c core.eol=lf archive`，1781 条目 / 1517 文件；本机与服务器 `sha256sum` 一致；归档内 `.env.local` / `private.pem` / `*.key` / `secrets/` 命中数 0 |
+| 备份 | `backup/sfoa-app-pre-98dbc72-20261207T132422.tar.gz`（9,436,319 B），排除 `node_modules` / `dist` / `.temp` / `projects` / `.workbuddy` / `.codegraph` |
+| 同步 | 解到 `staging-98dbc72`（1516 文件）→ `rsync -a --omit-dir-times --no-perms`（**不带 `--delete`**）覆盖 `app/`；`app/.env.local` 前后 sha256 均为 `5dc8c8d8…1361`，未被触碰 |
+| 迁移 | `yarn workspace @sfoa/control-plane db:migrate`：`022_platform_user_self_registered` APPLIED `2026-12-07T13:25:42.575Z`（`96e10e6c…6c27`）。`DROP CHECK chk_sfoa_platform_user_source` + 重建为四值（`MANUAL` / `ROUTE_AUTO` / `ROUTE_BACKFILL` / `SELF_REGISTERED`）；`source` 仍是 `VARCHAR(16)` |
+| 构建 | `@sfoa/control-plane` 4.3s、`@sfoa/mcp-server` 8.2s、`@sfoa/admin-api` 4.2s、`@sfoa/admin-web` 6.6s，全部通过 |
+| 服务 | `sfoa-mcp-server` PID `4087893` → **4106144**；`sfoa-admin-api` `4087947` → **4106158**；两者 `NRestarts=0`、`active`；`nginx`、`openclaw-gateway` 未重启 |
+| 健康 | `/health` 200、`/admin/api/ready` 200、nginx `:9000` 200、`/api/dsh/scenarios` 200；重启后等待 20s，PID 与 `NRestarts` 未变化，近 10 分钟 `-p err` 无任何条目 |
+| 新端点 | 匿名 `POST /api/dsh/platform-users/register` → `401 DSH_SCENARIO_TOKEN_INVALID`（"Self-registration requires a verified platform identity…"，含 correlationId）；同路径 `GET` → `405`（方法守卫）。`admin-api/dist/dsh/dsh-scenario-router.js` 命中 `platform-users/register` 1 处，`control-plane/dist/contracts.js` 命中 `SELF_REGISTERED` 1 处 |
+| 前端产物 | `packages/sfoa-admin-web/dist/assets` 命中「自助登记」1 个文件、「未归类（待分配）」1 个文件，证明 nginx 直接服务的就是本次构建；`restorecon -Rv dist` 后目录与 assets 均为 `httpd_sys_content_t` |
+| 未做 | 带真实 Buntu token 的端到端注册联调（本机无该测试 token，且本文档与仓库不收录 token）；控制台登录后手工点选「事业体 → 未归类（待分配）」筛选 |
+| 回滚 | 恢复 `backup/sfoa-app-pre-98dbc72-20261207T132422.tar.gz` 到 `app/` → 重建四包 → `systemctl restart sfoa-admin-api sfoa-mcp-server`。schema 回滚**非对称**：先把 CHECK 改回三值并删除台账 `022_platform_user_self_registered`，但若已产生 `SELF_REGISTERED` 行，必须先处理这些行（改回 `MANUAL` 或删除），否则约束加不回去 |
+
+---
+
 ## 2026-12-03 22:03 `50f96e1` 增量发布到 203（平台用户检索端点）
 
 只新增一个只读端点 `GET /api/dsh/platform-users?q=`，供 DSH 插件白名单选择器使用；无 schema 变化、无需迁移。
