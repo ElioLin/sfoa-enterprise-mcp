@@ -516,6 +516,7 @@ export class InMemoryControlPlaneStore implements TransactionalControlPlaneStore
           const records = [...this.platformUsers.values()]
             .filter((record) => options.includeDisabled === true || record.enabled)
             .filter((record) => options.businessUnitApi === undefined || record.businessUnitApi === options.businessUnitApi)
+            .filter((record) => options.unclassified !== true || record.businessUnitApi === null)
             .filter((record) => !keyword
               || record.platformUserId.toLocaleLowerCase('en-US').includes(keyword)
               || record.userName.toLocaleLowerCase('en-US').includes(keyword)

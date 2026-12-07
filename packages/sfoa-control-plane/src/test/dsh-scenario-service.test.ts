@@ -8,6 +8,8 @@ import {
   normalizeDshScenarioPayload,
   type DshScenarioActor,
 } from '../dsh-scenario-service.js';
+import { normalizeDshSelfRegisteredUserName } from '../dsh-scenario-contracts.js';
+import type { TransactionalControlPlaneStore } from '../store.js';
 import { InMemoryControlPlaneStore } from './in-memory-store.js';
 
 /**
@@ -319,4 +321,129 @@ test('DSH-01 an Admin Console change records a reserved platform marker', async 
   assert.equal(audits.items[0]?.actorAdmin, 'bootstrap-admin');
   assert.equal(audits.items[0]?.channel, 'ADMIN');
   assert.equal(audits.items[0]?.recordId, 'lead-follow-up');
+});
+
+/**
+ * DSH-02.2 self-registration, at the service boundary.
+ *
+ * The four outcomes are the contract, so each one is exercised separately: a first visit, a
+ * repeat, a disabled roster row and a disabled route. The HTTP layer only maps these to status
+ * codes; the precedence between them lives here.
+ */
+test('DSH-02.2 a self-registered name is sanitized, defaulted and bounded', () => {
+  assert.equal(normalizeDshSelfRegisteredUserName('  张  三  ', 'P1'), '张 三');
+  // C0/C1 control characters have no business in a display name; folding runs of whitespace keeps
+  // 「张 三」 and 「张  三」 from being two different people in the roster.
+  assert.equal(normalizeDshSelfRegisteredUserName('张\u0000\u0007\u009F三', 'P1'), '张三');
+  assert.equal(normalizeDshSelfRegisteredUserName('   ', 'P1'), 'P1');
+  assert.equal(normalizeDshSelfRegisteredUserName(undefined, 'P1'), 'P1');
+  assert.equal(normalizeDshSelfRegisteredUserName('x'.repeat(200), 'P1').length, 128);
+});
+
+test('DSH-02.2 self-registration writes one unclassified SELF_REGISTERED profile', async () => {
+  const { service, store } = newService();
+  const outcome = await service.ensureSelfRegisteredPlatformUser({
+    platformUserId: 'P9001',
+    userName: '  张  三  ',
+  });
+  assert.equal(outcome.kind, 'CREATED');
+  assert.ok(outcome.kind === 'CREATED');
+  assert.equal(outcome.record.platformUserId, 'P9001');
+  assert.equal(outcome.record.userName, '张 三');
+  assert.equal(outcome.record.businessUnitApi, null);
+  assert.equal(outcome.record.enabled, true);
+  assert.equal(outcome.record.source, 'SELF_REGISTERED');
+  assert.equal(outcome.record.remark, null);
+  // The registry is the source of truth: a create that returned a record but wrote nothing would
+  // make the next request authenticate a user the roster does not have.
+  assert.equal((await store.repositories.platformUsers.getByPlatformUserId('P9001'))?.source, 'SELF_REGISTERED');
+});
+
+test('DSH-02.2 self-registration never rewrites a profile that already exists', async () => {
+  const { service, store } = newService();
+  await store.repositories.platformUsers.create({
+    platformUserId: 'P9002', userName: '原名', businessUnitApi: null, enabled: true, source: 'MANUAL', remark: 'operator note',
+  });
+  const outcome = await service.ensureSelfRegisteredPlatformUser({ platformUserId: 'P9002', userName: '新名' });
+  assert.equal(outcome.kind, 'EXISTING');
+  assert.ok(outcome.kind === 'EXISTING');
+  assert.equal(outcome.record.userName, '原名');
+  assert.equal(outcome.record.source, 'MANUAL');
+  assert.equal(outcome.record.remark, 'operator note');
+});
+
+test('DSH-02.2 self-registration refuses a disabled profile before looking at the route', async () => {
+  const { service, store } = newService();
+  await store.repositories.platformUsers.create({
+    platformUserId: 'P9003', userName: '停用者', businessUnitApi: null, enabled: false, source: 'MANUAL', remark: null,
+  });
+  const route = await store.repositories.identityRoutes.create({
+    platformUserId: 'P9003', userName: '停用者', salesforceUsername: 'stopped@example.invalid', enabled: true, remark: null,
+  });
+  await store.repositories.identityRoutes.disable(route.id, route.rowVersion);
+
+  const outcome = await service.ensureSelfRegisteredPlatformUser({ platformUserId: 'P9003' });
+  // The profile state outranks the route state: both are disabled here, and "this person is
+  // disabled" is the stronger statement.
+  assert.equal(outcome.kind, 'PROFILE_DISABLED');
+  assert.equal((await store.repositories.platformUsers.getByPlatformUserId('P9003'))?.enabled, false);
+});
+
+test('DSH-02.2 self-registration refuses a disabled route and creates nothing', async () => {
+  const { service, store } = newService();
+  const route = await store.repositories.identityRoutes.create({
+    platformUserId: 'P9004', userName: 'P9004', salesforceUsername: 'stopped-route@example.invalid', enabled: true, remark: null,
+  });
+  await store.repositories.identityRoutes.disable(route.id, route.rowVersion);
+
+  assert.equal((await service.ensureSelfRegisteredPlatformUser({ platformUserId: 'P9004' })).kind, 'ROUTE_DISABLED');
+  assert.equal(await store.repositories.platformUsers.getByPlatformUserId('P9004'), undefined);
+});
+
+test('DSH-02.2 self-registration leaves an enabled route holder alone', async () => {
+  const { service, store } = newService();
+  await store.repositories.identityRoutes.create({
+    platformUserId: 'P9005', userName: 'P9005', salesforceUsername: 'route@example.invalid', enabled: true, remark: null,
+  });
+  // Already authenticated through the route, so there is no roster gap to fill and no business unit
+  // this service could honestly invent.
+  assert.equal((await service.ensureSelfRegisteredPlatformUser({ platformUserId: 'P9005' })).kind, 'AUTHENTICATED_BY_ROUTE');
+  assert.equal(await store.repositories.platformUsers.getByPlatformUserId('P9005'), undefined);
+});
+
+test('DSH-02.2 a lost create race is re-read instead of surfacing as a conflict', async () => {
+  const underlying = new InMemoryControlPlaneStore();
+  // The competing request has already committed this row.
+  await underlying.repositories.platformUsers.create({
+    platformUserId: 'P9006', userName: '先到者', businessUnitApi: null, enabled: true, source: 'SELF_REGISTERED', remark: null,
+  });
+  let profileReads = 0;
+  const winningRepositories = underlying.repositories;
+  const store: TransactionalControlPlaneStore = {
+    repositories: {
+      ...winningRepositories,
+      platformUsers: {
+        ...winningRepositories.platformUsers,
+        // This request's pre-write read happens before the other request commits; every later read
+        // is the post-conflict re-read.
+        getByPlatformUserId: async (platformUserId: string) => {
+          profileReads += 1;
+          return profileReads === 1
+            ? undefined
+            : winningRepositories.platformUsers.getByPlatformUserId(platformUserId);
+        },
+        create: async () => {
+          throw new ControlPlaneError('MCP_CONTROL_PLANE_CONFLICT', 'The unique key rejected a concurrent insert.');
+        },
+      },
+    },
+    transaction: (work) => underlying.transaction(work),
+  };
+  const service = new DshScenarioService(store);
+
+  const outcome = await service.ensureSelfRegisteredPlatformUser({ platformUserId: 'P9006', userName: '后到者' });
+  assert.equal(outcome.kind, 'EXISTING');
+  assert.ok(outcome.kind === 'EXISTING');
+  assert.equal(outcome.record.userName, '先到者');
+  assert.equal(profileReads, 2);
 });

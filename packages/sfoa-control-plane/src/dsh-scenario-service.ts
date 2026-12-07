@@ -14,8 +14,10 @@ import {
   DSH_SCENARIO_SCOPE_UNIT_LIMIT,
   DSH_SCENARIO_SCOPE_USER_LIMIT,
   dshBusinessSystemSchema,
+  normalizeDshSelfRegisteredUserName,
   readDshBusinessSystem,
   readDshPayloadBusinessSystem,
+  type DshSelfRegistrationOutcome,
 } from './dsh-scenario-contracts.js';
 import { ControlPlaneError } from './errors.js';
 import type {
@@ -399,6 +401,70 @@ export class DshScenarioService {
       businessUnitApi: user.businessUnitApi,
       businessUnitLabel: user.businessUnitApi === null ? null : labels.get(user.businessUnitApi) ?? null,
     })));
+  }
+
+  /**
+   * Self-registration for the plugin's first visit (DSH-02.2).
+   *
+   * The only write in this service that is not an operator action: a caller the request pipeline
+   * already authenticated may create *its own* roster row when the roster does not have one. Four
+   * properties are deliberate and are what keep it from becoming a side door:
+   *
+   * - **The id is never an argument the client controls.** It is the id the credential resolved to;
+   *   the body cannot name a person.
+   * - **Create only.** An existing row is returned or refused, never updated: a first visit must not
+   *   re-enable a profile an operator disabled, rename a colleague, or move somebody's business unit.
+   * - **Classified as unknown.** `businessUnitApi` is `null`; RunAI business units and MCP business
+   *   units are different vocabularies, so no automatic match exists and the honest value is "not
+   *   yet classified". The consequence — only always-visible scenarios — is the documented one.
+   * - **A route holder is not a roster gap.** Someone with an enabled identity route is already a
+   *   legitimate user and already sees the catalogue, so no row is invented for them.
+   *
+   * The precedence between the four states is the contract, and it is ordered from the strongest
+   * statement to the weakest: an explicit roster block beats an explicit route block, because
+   * "this person is disabled" is a decision about the person while a route is only about their CRM
+   * binding.
+   */
+  public async ensureSelfRegisteredPlatformUser(input: {
+    platformUserId: string;
+    userName?: string;
+  }): Promise<DshSelfRegistrationOutcome> {
+    const platformUserId = input.platformUserId;
+    const profile = await this.store.repositories.platformUsers.getByPlatformUserId(platformUserId);
+    if (profile) {
+      return profile.enabled
+        ? Object.freeze({ kind: 'EXISTING' as const, record: profile })
+        : Object.freeze({ kind: 'PROFILE_DISABLED' as const });
+    }
+
+    const route = await this.store.repositories.identityRoutes.getByPlatformUserId(platformUserId);
+    if (route) {
+      return route.enabled
+        ? Object.freeze({ kind: 'AUTHENTICATED_BY_ROUTE' as const })
+        : Object.freeze({ kind: 'ROUTE_DISABLED' as const });
+    }
+
+    try {
+      const created = await this.store.repositories.platformUsers.create({
+        platformUserId,
+        userName: normalizeDshSelfRegisteredUserName(input.userName, platformUserId),
+        businessUnitApi: null,
+        enabled: true,
+        source: 'SELF_REGISTERED',
+        remark: null,
+      });
+      return Object.freeze({ kind: 'CREATED' as const, record: created });
+    } catch (error) {
+      // Two first visits can race past the read above. The unique key on `platform_user_id` is the
+      // arbiter, so a conflict is not a failure: re-read the row that won and answer from its state
+      // exactly as if this call had read it first. Anything else is a genuine failure.
+      if (!(error instanceof ControlPlaneError) || error.code !== 'MCP_CONTROL_PLANE_CONFLICT') throw error;
+      const existing = await this.store.repositories.platformUsers.getByPlatformUserId(platformUserId);
+      if (!existing) throw error;
+      return existing.enabled
+        ? Object.freeze({ kind: 'EXISTING' as const, record: existing })
+        : Object.freeze({ kind: 'PROFILE_DISABLED' as const });
+    }
   }
 
   /**

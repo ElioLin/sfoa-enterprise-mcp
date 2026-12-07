@@ -4,6 +4,7 @@ import {
   ControlPlaneError,
   dshAttachmentIdSchema,
   dshAttachmentUploadSchema,
+  dshPlatformUserRegisterSchema,
   dshScenarioCreateSchema,
   dshScenarioIdSchema,
   dshScenarioListQuerySchema,
@@ -13,10 +14,12 @@ import {
   type DshBusinessUnitOption,
   type DshDeletedScenarioResponse,
   type DshPlatformUserOption,
+  type DshPlatformUserRegisterResponse,
   type DshScenarioListResponse,
   type DshScenarioResponse,
   type DshScenarioService,
   type DshStandardScenarioRecord,
+  type PlatformUserRecord,
 } from '@sfoa/control-plane';
 import { redactSensitiveText } from '@sfoa/identity-runtime';
 import { ZodError, type ZodTypeAny } from 'zod';
@@ -52,6 +55,8 @@ export const DSH_PERMISSION_SEGMENT = 'permission';
 export const DSH_BUSINESS_UNITS_SEGMENT = 'business-units';
 /** Manager-only roster lookup for the allow-list picker; a lookup, never a directory export. */
 export const DSH_PLATFORM_USERS_SEGMENT = 'platform-users';
+/** Self-registration: the one POST under `platform-users`, and the only write that is not an operator action. */
+export const DSH_PLATFORM_USER_REGISTER_SEGMENT = 'register';
 const DSH_PLATFORM_USER_QUERY_MAX = 128;
 const DSH_PLATFORM_USER_LOOKUP_LIMIT = 50;
 
@@ -127,6 +132,9 @@ export async function handleDshScenarioRequest(options: DshScenarioRouterOptions
         return;
       case 'PLATFORM_USERS':
         await handlePlatformUsers(options, resolution);
+        return;
+      case 'PLATFORM_USER_REGISTER':
+        await handlePlatformUserRegister(options, resolution, body);
         return;
       case 'SCENARIO':
         if (request.method === 'PUT') {
@@ -258,6 +266,98 @@ async function handlePlatformUsers(
     ? Object.freeze([])
     : await options.service.listPlatformUserOptions(keyword, DSH_PLATFORM_USER_LOOKUP_LIMIT);
   writeJson(options.response, 200, Object.freeze({ auth: resolution.auth, platformUsers }));
+}
+
+/**
+ * Self-registration (DSH-02.2): `POST /api/dsh/platform-users/register`.
+ *
+ * A plugin user with a valid credential but no roster row creates that row for themselves on first
+ * visit, so the standard-scenario page stops showing "this account has no MCP profile yet" to
+ * somebody the platform already authenticates.
+ *
+ * Three things are deliberately *not* accepted here:
+ *
+ * - **An Admin session.** An operator manages the roster; they are not a platform user and have no
+ *   id to register, so `verifiedPlatformUserId` is null and the answer is `401` rather than a
+ *   request to pick a person.
+ * - **A client-chosen id.** The id is the one the credential resolved to. The body schema strips
+ *   unknown keys, so `{"platformUserId":"someone-else"}` succeeds while creating *this* caller.
+ * - **A second channel into the platform.** No CSRF token is required because no cookie is,
+ *   either: the same CORS treatment as the rest of the plugin surface applies, and a browser
+ *   cannot attach somebody else's Authorization header.
+ *
+ * The status codes are the whole state machine: `201` created, `200` this caller is already known
+ * (either through the roster or through an enabled identity route, in which case `platformUser` is
+ * `null` because no row exists), `409` an operator disabled this person and a first visit must not
+ * undo it.
+ */
+async function handlePlatformUserRegister(
+  options: DshScenarioRouterOptions,
+  resolution: DshActorResolution,
+  body: ParsedBody,
+): Promise<void> {
+  const platformUserId = resolution.verifiedPlatformUserId;
+  if (!platformUserId) {
+    throw new DshHttpError(
+      'DSH_SCENARIO_TOKEN_INVALID',
+      'Self-registration requires a verified platform identity supplied by a token or a platform-identity header.',
+      401,
+    );
+  }
+  // Body is optional: an empty POST and `{}` both mean "register me with the id as my name".
+  const input = parseWithSchema(
+    dshPlatformUserRegisterSchema,
+    body.json === undefined ? Object.freeze({}) : requireJsonBody(body),
+  );
+  const outcome = await options.service.ensureSelfRegisteredPlatformUser({
+    platformUserId,
+    ...(input.userName === undefined ? {} : { userName: input.userName }),
+  });
+  switch (outcome.kind) {
+    case 'CREATED':
+      writeJson(options.response, 201, registeredPlatformUser(true, outcome.record));
+      return;
+    case 'EXISTING':
+      writeJson(options.response, 200, registeredPlatformUser(false, outcome.record));
+      return;
+    case 'AUTHENTICATED_BY_ROUTE':
+      writeJson(options.response, 200, Object.freeze({
+        created: false,
+        authenticated: true,
+        platformUser: null,
+      }));
+      return;
+    case 'PROFILE_DISABLED':
+      throw new DshHttpError(
+        'DSH_PLATFORM_USER_DISABLED',
+        'This platform user profile is disabled. Ask an administrator to enable it.',
+        409,
+      );
+    case 'ROUTE_DISABLED':
+      throw new DshHttpError(
+        'DSH_PLATFORM_USER_ROUTE_DISABLED',
+        'This platform user has a disabled identity route and no profile. Ask an administrator to review it.',
+        409,
+      );
+  }
+}
+
+/** Exactly the five profile fields the caller may see: no `id`, `remark` or `rowVersion`. */
+function registeredPlatformUser(
+  created: boolean,
+  record: PlatformUserRecord,
+): DshPlatformUserRegisterResponse {
+  return Object.freeze({
+    created,
+    authenticated: true,
+    platformUser: Object.freeze({
+      platformUserId: record.platformUserId,
+      userName: record.userName,
+      businessUnitApi: record.businessUnitApi,
+      enabled: record.enabled,
+      source: record.source,
+    }),
+  });
 }
 
 async function handleCreate(
@@ -423,6 +523,7 @@ type DshRoute =
   | Readonly<{ kind: 'PERMISSION' }>
   | Readonly<{ kind: 'BUSINESS_UNITS' }>
   | Readonly<{ kind: 'PLATFORM_USERS' }>
+  | Readonly<{ kind: 'PLATFORM_USER_REGISTER' }>
   | Readonly<{ kind: 'SCENARIO'; scenarioId: string }>
   | Readonly<{ kind: 'UPLOAD'; scenarioId: string }>
   | Readonly<{ kind: 'ATTACHMENT'; scenarioId: string; attachmentId: string }>;
@@ -432,6 +533,11 @@ function matchDshRoute(pathname: string): DshRoute {
   const rest = pathname.slice(DSH_API_PREFIX.length).replace(/^\/+/u, '').replace(/\/+$/u, '');
   if (rest === DSH_BUSINESS_UNITS_SEGMENT) return Object.freeze({ kind: 'BUSINESS_UNITS' });
   if (rest === DSH_PLATFORM_USERS_SEGMENT) return Object.freeze({ kind: 'PLATFORM_USERS' });
+  // Exact match, and only after the collection: a prefix rule would make every future
+  // `platform-users/<anything>` a registration endpoint, which is the opposite of a closed surface.
+  if (rest === `${DSH_PLATFORM_USERS_SEGMENT}/${DSH_PLATFORM_USER_REGISTER_SEGMENT}`) {
+    return Object.freeze({ kind: 'PLATFORM_USER_REGISTER' });
+  }
   if (rest !== 'scenarios' && !rest.startsWith('scenarios/')) throw notFound();
   const parts = rest.split('/').map(decodePathSegment);
   if (parts[0] !== 'scenarios') throw notFound();
@@ -459,7 +565,9 @@ function assertMethodAllowed(route: DshRoute, method: string | undefined): void 
     ? ['GET', 'POST']
     : route.kind === 'PERMISSION' || route.kind === 'BUSINESS_UNITS' || route.kind === 'PLATFORM_USERS'
       ? ['GET']
-      : route.kind === 'UPLOAD'
+      : route.kind === 'PLATFORM_USER_REGISTER'
+        ? ['POST']
+        : route.kind === 'UPLOAD'
           ? ['POST']
           : route.kind === 'SCENARIO'
             ? ['PUT', 'DELETE']

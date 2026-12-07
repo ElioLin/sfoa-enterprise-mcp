@@ -40,6 +40,12 @@ const BUNTU_TOKENS: Readonly<Record<string, string>> = Object.freeze({
   'buntu-c': 'platform-c',
   'buntu-void': 'platform-void',
   'buntu-dormant': 'platform-dormant',
+  // DSH-02.2: callers with no roster profile at all, used by the self-registration test. Each one
+  // needs its own token because a registration is a one-way write per platform user.
+  'buntu-self': 'platform-self',
+  'buntu-self-blank': 'platform-self-blank',
+  'buntu-self-race': 'platform-self-race',
+  'buntu-self-dormant': 'platform-self-dormant',
 });
 
 class FakeBuntuValidator implements BuntuTokenValidator {
@@ -1038,6 +1044,155 @@ test('DSH-02 platform-user lookup: manager-only, keyword-filtered, disabled excl
   assert.equal(tooLong.status, 400);
   assert.equal((await tooLong.json() as Readonly<{ error: Readonly<{ code: string }> }>).error.code,
     'DSH_SCENARIO_INPUT_INVALID');
+});
+
+/**
+ * DSH-02.2 self-registration.
+ *
+ * The endpoint exists so a plugin user the platform already authenticates can stop being told
+ * "this account has no MCP profile yet". Everything that makes it safe is asserted here rather
+ * than assumed: the platform user id comes from the credential and never from the body, an Admin
+ * session is not a platform user, a disabled state is refused instead of repaired, and a repeat or
+ * a concurrent repeat produces one row rather than a second identity.
+ */
+test('DSH-02.2 self-registration: credential-owned id, create-only, disabled states refused', async (context) => {
+  const harness = await startHarness();
+  context.after(() => harness.server.close());
+
+  await harness.store.repositories.businessUnits.create({
+    businessUnitApi: 'BU_A', label: '事业体A', enabled: true, remark: null,
+  });
+  const publish = async (body: unknown): Promise<void> => {
+    const response = await jsonRequest(harness.root, '/scenarios', { method: 'POST', token: 'buntu-manager', body });
+    assert.equal(response.status, 201, `publish ${JSON.stringify(body)}`);
+  };
+  // One company-wide scenario and one restricted to BU_A: an unclassified profile sees only the first.
+  await publish({ scenarioId: 'all-scene', title: '全员场景', description: '所有人可见', scenarioPayload: {} });
+  await publish({
+    scenarioId: 'bu-scene', title: 'A 事业体场景', description: '仅 A 事业体可见', scenarioPayload: {},
+    scope: { scopeMode: 'RESTRICTED', businessUnitApis: ['BU_A'] },
+  });
+
+  type RegisterBody = Readonly<{
+    created: boolean;
+    authenticated: boolean;
+    platformUser: Readonly<{
+      platformUserId: string; userName: string; businessUnitApi: string | null;
+      enabled: boolean; source: string;
+    }> | null;
+  }>;
+  const users = harness.store.repositories.platformUsers;
+  const register = (token: string | undefined, body?: unknown) => jsonRequest(
+    harness.root,
+    '/platform-users/register',
+    { method: 'POST', ...(token === undefined ? {} : { token }), ...(body === undefined ? {} : { body }) },
+  );
+  const errorCode = async (response: Response): Promise<string> =>
+    (await response.json() as Readonly<{ error: Readonly<{ code: string }> }>).error.code;
+
+  // 1. A first visit creates exactly the five documented fields: unclassified, enabled, self-registered.
+  const first = await register('buntu-self', { userName: '张三' });
+  assert.equal(first.status, 201);
+  assert.deepEqual(await first.json(), {
+    created: true,
+    authenticated: true,
+    platformUser: {
+      platformUserId: 'platform-self', userName: '张三', businessUnitApi: null,
+      enabled: true, source: 'SELF_REGISTERED',
+    },
+  });
+
+  // 2. The very next catalogue read authenticates that token, with no business unit and only ALL.
+  const catalogue = await jsonRequest(harness.root, '/scenarios', { token: 'buntu-self' });
+  assert.equal(catalogue.status, 200);
+  const listing = await catalogue.json() as Readonly<{
+    auth: Readonly<{ authenticated: boolean; platformUserId: string | null; businessUnitApi: string | null }>;
+    scenarios: readonly Readonly<{ scenarioId: string }>[];
+  }>;
+  assert.equal(listing.auth.authenticated, true);
+  assert.equal(listing.auth.platformUserId, 'platform-self');
+  assert.equal(listing.auth.businessUnitApi, null);
+  assert.deepEqual(listing.scenarios.map((entry) => entry.scenarioId).sort(), ['all-scene']);
+
+  // 3. Retrying is idempotent: 200, created:false, one row, and the stored name is not overwritten.
+  const repeated = await register('buntu-self', { userName: '李四' });
+  assert.equal(repeated.status, 200);
+  const repeatedBody = await repeated.json() as RegisterBody;
+  assert.equal(repeatedBody.created, false);
+  assert.equal(repeatedBody.authenticated, true);
+  assert.equal(repeatedBody.platformUser?.userName, '张三');
+  const roster = await users.list({ limit: 100, offset: 0 });
+  assert.equal(roster.items.filter((entry) => entry.platformUserId === 'platform-self').length, 1);
+
+  // 4. A disabled identity route with no profile is a refusal, and nothing is created.
+  const routeBlocked = await register('buntu-disabled-route', {});
+  assert.equal(routeBlocked.status, 409);
+  assert.equal(await errorCode(routeBlocked), 'DSH_PLATFORM_USER_ROUTE_DISABLED');
+  assert.equal(await users.getByPlatformUserId('platform-disabled'), undefined);
+
+  // 5. A disabled profile is refused too — and neither re-enabled nor re-sourced nor renamed.
+  await users.create({
+    platformUserId: 'platform-self-dormant', userName: '原姓名', businessUnitApi: 'BU_A',
+    enabled: false, source: 'MANUAL', remark: null,
+  });
+  const profileBlocked = await register('buntu-self-dormant', { userName: '改名' });
+  assert.equal(profileBlocked.status, 409);
+  assert.equal(await errorCode(profileBlocked), 'DSH_PLATFORM_USER_DISABLED');
+  const dormant = await users.getByPlatformUserId('platform-self-dormant');
+  assert.equal(dormant?.enabled, false);
+  assert.equal(dormant?.source, 'MANUAL');
+  assert.equal(dormant?.userName, '原姓名');
+
+  // 6. No credential at all is a 401, not a 200 with `authenticated:false`: there is nobody to register.
+  const anonymous = await register(undefined, {});
+  assert.equal(anonymous.status, 401);
+  assert.equal(await errorCode(anonymous), 'DSH_SCENARIO_TOKEN_INVALID');
+
+  // An Admin session is an operator, not a platform user, so it cannot register anyone either —
+  // including the bootstrapped full-access account.
+  const login = await fetch(`${harness.root}/admin/api/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: ORIGIN },
+    body: JSON.stringify({ username: ADMIN, password: PASSWORD }),
+  });
+  assert.equal(login.status, 200);
+  const cookie = login.headers.get('set-cookie');
+  assert.ok(cookie);
+  const adminRegister = await fetch(`${harness.root}/api/dsh/platform-users/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: ORIGIN, Cookie: cookie },
+    body: JSON.stringify({ userName: '后台账号' }),
+  });
+  assert.equal(adminRegister.status, 401);
+  assert.equal(await errorCode(adminRegister), 'DSH_SCENARIO_TOKEN_INVALID');
+
+  // 7. A body that names somebody else is stripped: the row is still the token's own identity.
+  //    A blank name falls back to that identity, which is the same call.
+  const spoof = await register('buntu-self-blank', { platformUserId: 'attacker', userName: '   ' });
+  assert.equal(spoof.status, 201);
+  const spoofBody = await spoof.json() as RegisterBody;
+  assert.equal(spoofBody.platformUser?.platformUserId, 'platform-self-blank');
+  assert.equal(spoofBody.platformUser?.userName, 'platform-self-blank');
+  assert.equal(await users.getByPlatformUserId('attacker'), undefined);
+
+  // 8. A name of the wrong type or over the column bound is a contract error, not a truncation.
+  for (const userName of [123, 'x'.repeat(129)]) {
+    const invalid = await register('buntu-self-race', { userName });
+    assert.equal(invalid.status, 400, `userName ${String(userName).length}`);
+    assert.equal(await errorCode(invalid), 'DSH_SCENARIO_INPUT_INVALID');
+  }
+  assert.equal(await users.getByPlatformUserId('platform-self-race'), undefined);
+
+  // 9. Two concurrent first visits: one create wins, the other re-reads it, and one row exists.
+  const [left, right] = await Promise.all([
+    register('buntu-self-race', { userName: '并发甲' }),
+    register('buntu-self-race', { userName: '并发乙' }),
+  ]);
+  assert.deepEqual([left.status, right.status].sort((a, b) => a - b), [200, 201]);
+  const raced = (await users.list({ limit: 100, offset: 0 })).items
+    .filter((entry) => entry.platformUserId === 'platform-self-race');
+  assert.equal(raced.length, 1);
+  assert.ok(raced[0]?.userName === '并发甲' || raced[0]?.userName === '并发乙');
 });
 
 function sha256(value: Buffer): string {

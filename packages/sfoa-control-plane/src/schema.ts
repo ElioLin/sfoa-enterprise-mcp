@@ -79,7 +79,7 @@ export interface PlatformUserTable {
   /** NULL means registered but not yet classified; such a user only sees ALL scenarios. */
   business_unit_api: string | null;
   enabled: BooleanNumber;
-  source: 'MANUAL' | 'ROUTE_AUTO' | 'ROUTE_BACKFILL';
+  source: 'MANUAL' | 'ROUTE_AUTO' | 'ROUTE_BACKFILL' | 'SELF_REGISTERED';
   remark: string | null;
   row_version: Generated<string>;
   created_at: GeneratedTimestamp;

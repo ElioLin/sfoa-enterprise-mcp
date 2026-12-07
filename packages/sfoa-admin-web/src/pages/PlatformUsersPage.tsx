@@ -61,7 +61,19 @@ const SOURCE_LABELS: Readonly<Record<PlatformUserSource, string>> = Object.freez
   ROUTE_AUTO: '路由自动建档',
   // Inserted by migration 020 from the routes that already existed before this register did.
   ROUTE_BACKFILL: '路由存量回填',
+  // Created by the DSH plugin itself on a first visit with a valid credential and no profile.
+  SELF_REGISTERED: '自助登记',
 });
+
+/**
+ * The business-unit filter's "not classified yet" option.
+ *
+ * It cannot be an empty value: an empty filter is indistinguishable from "no filter" and would
+ * silently show the whole roster. It also cannot be a plausible business-unit code — those must
+ * start with a letter or digit — so the underscore-prefixed sentinel can never collide with a real
+ * unit. This is the queue an operator works through after self-registration.
+ */
+const UNCLASSIFIED_FILTER = '__unclassified__';
 
 export default function PlatformUsersPage() {
   const queryClient = useQueryClient();
@@ -79,6 +91,7 @@ export default function PlatformUsersPage() {
   const [form] = Form.useForm<PlatformUserForm>();
 
   const offset = (page - 1) * pageSize;
+  const unclassifiedOnly = businessUnitFilter === UNCLASSIFIED_FILTER;
   const query = useQuery({
     queryKey: ['platform-users', pageSize, offset, keyword, businessUnitFilter, includeDisabled],
     queryFn: () => adminApi.platformUsers({
@@ -86,7 +99,9 @@ export default function PlatformUsersPage() {
       offset,
       includeDisabled,
       ...(keyword ? { keyword } : {}),
-      ...(businessUnitFilter ? { businessUnitApi: businessUnitFilter } : {}),
+      ...(unclassifiedOnly
+        ? { unclassified: true }
+        : businessUnitFilter ? { businessUnitApi: businessUnitFilter } : {}),
     }),
   });
   // The picker only offers enabled units: a disabled one must not receive new classifications.
@@ -258,7 +273,7 @@ export default function PlatformUsersPage() {
             placeholder="全部事业体"
             aria-label="按事业体筛选"
             style={{ minWidth: 220 }}
-            options={unitOptions}
+            options={[{ value: UNCLASSIFIED_FILTER, label: '未归类（待分配）' }, ...unitOptions]}
             onChange={(value) => { setBusinessUnitFilter(value); setPage(1); }}
           />
           <Space size={6}>

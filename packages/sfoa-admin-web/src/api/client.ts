@@ -115,6 +115,8 @@ export type PlatformUserWriteBody = Readonly<{
 export type PlatformUserQuery = Readonly<{
   keyword?: string;
   businessUnitApi?: string;
+  /** Only profiles with no business unit yet — the queue self-registration fills. */
+  unclassified?: boolean;
   includeDisabled?: boolean;
   limit?: number;
   offset?: number;
@@ -211,6 +213,7 @@ export const adminApi = Object.freeze({
     });
     if (query.keyword) search.set('keyword', query.keyword);
     if (query.businessUnitApi) search.set('businessUnitApi', query.businessUnitApi);
+    if (query.unclassified) search.set('unclassified', 'true');
     return request<AdminPlatformUsersResponse>(`/platform-users?${search.toString()}`);
   },
   createPlatformUser: (input: PlatformUserWriteBody & Readonly<{ source?: PlatformUserSource }>) =>

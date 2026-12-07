@@ -134,6 +134,7 @@ RESTRICTED 是**并集，没有黑名单**：命中任一条件即可见。
 | GET | `/api/dsh/scenarios/permission` | 无需 | 权限快速预检 |
 | GET | `/api/dsh/business-units` | 需认证 | 事业体词表，供插件的「发给哪个事业体」选择器使用（DSH-02） |
 | GET | `/api/dsh/platform-users?q=` | 可管理 | 平台用户编号检索，供「指定用户」白名单选择器使用（DSH-02.1）；非管理者 403 |
+| POST | `/api/dsh/platform-users/register` | 需 Token / 身份头 | 首次访问自助建档（DSH-02.2）；**不接受 Admin 会话**，无平台身份返回 401 |
 | POST | `/api/dsh/scenarios` | 可管理 | 新建标准场景（同 ID 则走编辑升版） |
 | PUT | `/api/dsh/scenarios/{scenarioId}` | 可管理 | 编辑标准场景（强制升版） |
 | DELETE | `/api/dsh/scenarios/{scenarioId}` | 可管理 | 软删除（返回墓碑） |
@@ -252,6 +253,65 @@ Query：
 - 最多返回 50 条，按平台用户编号排序；只返回 `enabled = 1` 的档案，停用的不会被选中（它无法认证，也就永远看不到场景）。
 - 这里查不到的人**仍然可以填进白名单**（§5.7 不校验存在性，支持"先授权、后建档"）。插件必须允许手工输入编号，不能把这个下拉当作硬校验。
 - 只读；档案维护在后台「用户与事业体」页（§7）。
+
+### 自助建档 `POST /api/dsh/platform-users/register`（DSH-02.2）
+
+插件在「标准场景」页签首次拿到 `auth.authenticated: false` 且用户明确带着有效凭据时调用。它只做一件事：**在名册里为调用者本人补一条档案**，页面因此不再是「当前账号还没有在 MCP 平台建档」的空态。
+
+适用身份：`Authorization: Bearer <buntu-token>`、`X-Buntu-Token`、`?buntuToken=`、body 里的 `buntuToken`，或 `Authorization: Bearer <MCP_CLIENT_TOKEN>` + `X-SFOA-Platform-User: <id>`（仅 `internal_bearer`）。**Admin 会话不是平台用户**，用 Cookie 调用一律 `401`；本接口也不要求 CSRF（不读 Cookie，沿用插件侧的 CORS）。
+
+请求（body 可省略，也可为 `{}`）：
+
+```json
+{ "userName": "张三" }
+```
+
+| 字段 | 必填 | 说明 |
+| --- | --- | --- |
+| `userName` | 否 | 显示名，字符串，≤ 128 字符。去控制字符、折叠空白、trim 后为空则回退为平台用户编号 |
+| `platformUserId` | — | **不接受**。编号只能来自已校验的 token / 身份头；body 里出现该字段会被忽略（不是报错） |
+
+响应 `201`（新建）或 `200`（已存在）：
+
+```json
+{
+  "created": true,
+  "authenticated": true,
+  "platformUser": {
+    "platformUserId": "61979",
+    "userName": "张三",
+    "businessUnitApi": null,
+    "enabled": true,
+    "source": "SELF_REGISTERED"
+  }
+}
+```
+
+- 只返回以上 5 个字段，不暴露 `id`、`remark`、`rowVersion`。
+- `businessUnitApi` 恒为 `null`（未归类）：RunAI 事业体与 MCP 事业体口径不同，无法自动匹配，需要运营在后台分配。
+- 幂等：`created:false` + 已有记录，可安全重试；并发重复调用只会产生一条档案（唯一键兜底，冲突后重读返回现有状态）。
+
+判定矩阵（按此顺序，前一条命中即返回）：
+
+| # | 名册 `sfoa_platform_user` | 身份路由 `sfoa_identity_route` | 结果 |
+| --- | --- | --- | --- |
+| 1 | 存在且 `enabled = 0` | 任意 | `409 DSH_PLATFORM_USER_DISABLED`，**不改动、不重新启用** |
+| 2 | 存在且 `enabled = 1` | 任意 | `200`，`created:false`，返回现有记录（**不覆盖**姓名与事业体） |
+| 3 | 无 | 存在且 `enabled = 0` | `409 DSH_PLATFORM_USER_ROUTE_DISABLED`，**不建档** |
+| 4 | 无 | 存在且 `enabled = 1` | `200`，`created:false`，`platformUser:null`（已是合法用户，无需建档） |
+| 5 | 无 | 无 | `201`，写入 `source = SELF_REGISTERED`、`businessUnitApi = NULL`、`enabled = 1` |
+
+> 第 1 条优先于第 3 条：「这个人被停用」是关于人的决定，比「他的 CRM 绑定被停用」更强；两者都停用时返回 `DSH_PLATFORM_USER_DISABLED`。
+
+错误：
+
+| HTTP | code | 场景 |
+| --- | --- | --- |
+| 400 | `DSH_SCENARIO_INPUT_INVALID` | `userName` 非字符串或超过 128 字符 |
+| 400/415 | `DSH_SCENARIO_REQUEST_INVALID` / `DSH_SCENARIO_UNSUPPORTED_MEDIA_TYPE` | 有 body 但不是合法 JSON / 不是 `application/json` |
+| 401 | `DSH_SCENARIO_TOKEN_INVALID` | 没有可验证的平台身份（无 token、token 无效、凭据停用、Admin 会话） |
+| 409 | `DSH_PLATFORM_USER_DISABLED` | 名册中存在但已停用 |
+| 409 | `DSH_PLATFORM_USER_ROUTE_DISABLED` | 存在停用的身份路由且名册无档案 |
 
 ### 业务系统（`businessSystem`，DSH-01.1）
 
@@ -460,7 +520,10 @@ curl -X POST http://127.0.0.1:8081/api/dsh/scenarios/account-review/attachments 
 | 403 | `DSH_SCENARIO_CSRF_INVALID` | 后台 Session 调用且缺少 CSRF（仅后台） |
 | 404 | `DSH_SCENARIO_NOT_FOUND` | 场景或附件不存在 / 已软删除 / 未上架 |
 | 405 | `DSH_SCENARIO_METHOD_NOT_ALLOWED` | 方法不匹配 |
+| 401 | `DSH_SCENARIO_TOKEN_INVALID` | 自助建档缺少可验证的平台身份（含 Admin 会话、无效 token、已停用凭据）（DSH-02.2） |
 | 409 | `MCP_CONTROL_PLANE_CONFLICT` | 并发写入冲突 |
+| 409 | `DSH_PLATFORM_USER_DISABLED` | 自助建档：该平台用户在名册中已存在但 `enabled = 0`（DSH-02.2） |
+| 409 | `DSH_PLATFORM_USER_ROUTE_DISABLED` | 自助建档：该平台用户存在停用的身份路由且名册无档案（DSH-02.2） |
 | 413 | `DSH_SCENARIO_REQUEST_TOO_LARGE` | 附件或请求体超限 |
 | 415 | `DSH_SCENARIO_UNSUPPORTED_MEDIA_TYPE` | 非 `application/json` 或 `multipart/form-data` |
 | 500 | `MCP_ADMIN_AUDIT_FAILED` | 审计落库失败，变更已回滚（不会出现「改了但没记录」） |
@@ -494,13 +557,14 @@ DSH-02 之后，与标准场景相关的后台页面有四个，各自职责单�
 - 场景卡片展示 **业务系统** 与 **可见范围**（`全员可见` 或 事业体标签 + 「指定用户 N 人」）；卡片上方提供**关键字搜索**与**业务系统筛选**。
 - 新建/编辑弹窗的「可见范围」是单选：`全员可见` / `指定范围`。选「指定范围」时必须至少给一个事业体或一个平台用户，否则前端拦下、服务端再用 `400 MCP_CONTROL_PLANE_CONFIGURATION_INVALID` 兜底。
 - 「用户与事业体」页支持**批量粘贴导入**（`平台用户编号,用户名称,事业体 API`），逐行报告失败原因；已存在的编号跳过而不覆盖。
+- 「用户与事业体」页的「事业体」筛选提供**「未归类（待分配）」**选项（请求参数 `?unclassified=true`）。这是自助登记用户的待办队列：选中后即列出还没分配事业体的人，直接编辑分配即可。
 - 卡片为等高网格（`grid-auto-rows: 1fr`）：标题最多 2 行、介绍最多 3 行，Skill 与附件超出上限时折叠为 `+N` 气泡，操作区固定在卡片底部。
 
 ---
 
 ## 8. 部署与运维
 
-1. 执行迁移：`yarn db:migrate`。相关迁移按顺序为 `018_dsh_standard_scenarios`（建表）、`019_dsh_scenario_business_system`（加列并回填）、`020_business_units_platform_users`（事业体与平台用户档案 + 存量路由回填）、`021_dsh_scenario_scope`（`scope_mode` 列 + 两张授权表）。
+1. 执行迁移：`yarn db:migrate`。相关迁移按顺序为 `018_dsh_standard_scenarios`（建表）、`019_dsh_scenario_business_system`（加列并回填）、`020_business_units_platform_users`（事业体与平台用户档案 + 存量路由回填）、`021_dsh_scenario_scope`（`scope_mode` 列 + 两张授权表）、`022_platform_user_self_registered`（`source` 约束放宽到 `SELF_REGISTERED`，不改列宽、不回填）。
 2. 迁移 020 的存量回填：把 `sfoa_identity_route` 里已有的 `platform_user_id` 全部插入 `sfoa_platform_user`（`source = 'ROUTE_BACKFILL'`、`business_unit_api = NULL`）。**必须先跑这一步**：`sfoa_platform_user` 是全员超集，漏了存量用户会让「用户与事业体」页看起来少了人。
 3. 迁移 021 给所有存量场景置 `scope_mode = 'ALL'`，即升级前后可见性完全一致，无需人工逐条确认。
 4. 反向代理（与 `/admin/api/` 同一后端）：
@@ -529,3 +593,5 @@ DSH-02 之后，与标准场景相关的后台页面有四个，各自职责单�
 | 可见范围只在场景粒度 | 没有「事业体默认可见某类场景」这类规则 | 场景数增长后，逐个维护成本上升；若出现稳定模式，再引入模板或按 `businessSystem` 的批量授权 |
 | 插件端尚未实现范围 UI | 本次只交付 MCP 后端与后台（DSH 插件侧单独迭代） | 插件新建标准场景时可用 `/api/dsh/business-units` 带出事业体选项、用 `scope` 提交；不实现也不影响既有行为（默认 `ALL`） |
 | 事业体删除是硬阻塞 | 仍被用户或场景引用时 `409 MCP_CONTROL_PLANE_CONFLICT` | 运维路径是「先停用，迁移完引用再删」；停用不影响历史记录可读 |
+| 自助登记只建「未归类」档案 | `POST /api/dsh/platform-users/register` 只写 `businessUnitApi = NULL` 的 `SELF_REGISTERED` 行，不猜事业体、不做 RunAI→MCP 映射 | 该用户**只能看到 `ALL` 场景**，直到运营在「用户与事业体」页分配事业体。分配入口：该页「事业体」筛选的「未归类（待分配）」（`GET /admin/api/platform-users?unclassified=true`）。若自助登记用户本身有**停用的**身份路由或**停用的**档案，接口返回 409 而不是绕过停用 |
+| 自助登记不重新启用任何东西 | 已存在的档案 / 路由一律不 update，只读后返回或拒绝 | 一次误停用不会被用户自己的首次访问「复活」；恢复必须由运营在后台操作 |

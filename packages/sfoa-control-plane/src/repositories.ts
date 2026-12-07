@@ -524,6 +524,15 @@ export interface BusinessUnitRepository {
 export type PlatformUserListOptions = ListOptions & Readonly<{
   keyword?: string;
   businessUnitApi?: string;
+  /**
+   * Restrict the page to profiles that are registered but not yet classified
+   * (`business_unit_api IS NULL`).
+   *
+   * This is how an operator finds the queues self-registration creates. It is a distinct flag
+   * rather than an empty `businessUnitApi` because "no value" and "the value NULL" are different
+   * questions and an empty code is not a business unit.
+   */
+  unclassified?: boolean;
   includeDisabled?: boolean;
 }>;
 

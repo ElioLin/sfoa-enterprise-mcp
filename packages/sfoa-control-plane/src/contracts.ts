@@ -191,7 +191,7 @@ export type BusinessUnitRecord = Readonly<{
   updatedAt: string;
 }>;
 
-export const PLATFORM_USER_SOURCES = ['MANUAL', 'ROUTE_AUTO', 'ROUTE_BACKFILL'] as const;
+export const PLATFORM_USER_SOURCES = ['MANUAL', 'ROUTE_AUTO', 'ROUTE_BACKFILL', 'SELF_REGISTERED'] as const;
 export type PlatformUserSource = (typeof PLATFORM_USER_SOURCES)[number];
 
 /**

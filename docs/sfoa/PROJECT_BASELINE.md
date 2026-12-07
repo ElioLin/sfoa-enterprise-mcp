@@ -172,6 +172,27 @@ This current contract supersedes the historical interaction restrictions below;
 historical test/deployment evidence is retained as historical evidence.
 
 
+2026-12-07: DSH-02.2 lets the standard-scenario plugin register its own users.
+`POST /api/dsh/platform-users/register` creates a `sfoa_platform_user` row for the caller a token or
+a client-token-gated platform-identity header already authenticated: the id comes from that
+credential, the display name from an optional `userName` (sanitized, falling back to the id), and
+the row is written as `business_unit_api = NULL`, `enabled = 1`, `source = SELF_REGISTERED`
+(migration 022 widens the `source` CHECK constraint only — no column width, no table, no backfill).
+It is create-only and idempotent: an existing enabled profile answers `200` with that row, an
+existing disabled profile answers `409 DSH_PLATFORM_USER_DISABLED`, an enabled identity route
+answers `200` with `platformUser: null` because its holder is already a legitimate user, and a
+disabled route answers `409 DSH_PLATFORM_USER_ROUTE_DISABLED`. Profile state deliberately outranks
+route state, because "this person is disabled" is a decision about the person while a route is only
+their CRM binding, and no profile or route is ever updated, re-enabled or renamed by a first visit.
+The platform user id is never accepted from the body or the query, and an Admin session — an
+operator, not a platform user — is refused with `401 DSH_SCENARIO_TOKEN_INVALID`. The resolved
+`verifiedPlatformUserId` stays an internal actor-resolution field: it is not part of the `auth` DTO
+and is never serialized. Console side: the roster page labels the new source and its business-unit
+filter gained a 「未归类（待分配）」view (`GET /admin/api/platform-users?unclassified=true`), which is
+the queue an operator works through to assign the business unit that decides visibility. No MCP
+account routing, Tool, Provider, identity-route matching, DML governance or Audit fail-open
+semantic change; see [the scenario client contract](DSH_STANDARD_SCENARIOS_API.md) §2 / §6 / §9.
+
 2026-12-03: DSH-02 splits standard-scenario visibility from platform identity. A scenario now carries
 `scopeMode` (`ALL`, the default and what migration 021 writes on every existing row, or `RESTRICTED`)
 and, when restricted, a union of 事业体 codes and individually named platform users; there is
@@ -632,3 +653,4 @@ All three criteria are satisfied. The completed P1 Gate subsequently received ma
 | DSH-SCENARIOS-BL-1.1 | 2026-11-17 | Promote the DSH scenario business system from a payload key to a first-class field: `dshBusinessSystemSchema` (trim, 1–32, no `\ / : * ? " < > |`) as the optional create/update field with top-level → `scenarioPayload.businessSystem` → `CRM` read priority, the same value written back to both places on every write (payload stays `passthrough`), migration 019 adding indexed `crm_dsh_standard_scenarios.business_system` with a payload-derived backfill that touches neither `revision`/`version`/`updated_at`, `GET /api/dsh/scenarios?businessSystem=X` exact case-insensitive filtering, and a Console form field, catalogue tag/filter, keyword search and equal-height card layout. No MCP Tool, Provider, Salesforce authorization, identity-routing, DML governance, or Audit fail-open semantic change. |
 | SCOPED-CONSOLE-ACCOUNTS-BL-1.0 | 2026-10-15 | Add config-file restricted Console accounts under ADR-0034: a nine-id module contract over an explicit default-deny `(method, path)` endpoint table, one privilege tier plus a bootstrap-Admin `fullAccess` short-circuit, enumerated read-only cross-module closures, `modules` on `AdminSessionDto`, Console navigation/landing/in-place 403 derived from it, fail-closed startup validation, per-account login limiting with a source backstop, and `actor_admin` attribution with migration 015 and an `actorAdmin` audit filter. Console account-access layer only: no MCP Tool, Tool contract, provider, request lifecycle, governance, or Salesforce behavior change. |
 | DSH-SCENARIO-SCOPE-BL-1.0 | 2026-12-03 | Add a business-unit visibility scope to DSH standard scenarios and a Salesforce-free roster under ADR-0037: `sfoa_business_unit` master data whose immutable `business_unit_api` (case-sensitive, `as_cs`) is the only matching key while `label` is presentation, `sfoa_platform_user` as the superset roster for every platform user with `sfoa_identity_route` demoted to an optional CRM binding, migration 020 with a `ROUTE_BACKFILL` profile per existing route, migration 021 adding `scope_mode` plus the two grant tables with every existing scenario set to `ALL`, `auth.authenticated = route.enabled OR profile.enabled` split from the unchanged `canManageStandardScenario = route.enabled AND can_manage_dsh_scenarios`, per-request union resolution over business units or an explicit person allow-list with no deny list, `RESTRICTED`-with-no-grants refused as `400 MCP_CONTROL_PLANE_CONFIGURATION_INVALID`, allow-list stripped for non-managers, revocation deliberately absent from `deletedScenarioIds`, and the `platform-users` / `business-units` Console modules plus the scenario scope editor and roster-backed route picker. Admin API DSH surface and control-plane schema only: no MCP account routing, Tool, Provider, identity-route matching, DML governance, or Audit fail-open semantic change. |
+| DSH-SELF-REGISTER-BL-1.0 | 2026-12-07 | Add plugin-driven platform-user self-registration: `POST /api/dsh/platform-users/register` creates an `SELF_REGISTERED` profile for the caller the request already authenticated (Buntu token, USER_BOUND credential or client-token-gated platform header), with `business_unit_api = NULL` and `enabled = 1`, resolved from the credential rather than the body, create-only and idempotent with a profile-before-route decision order, `401 DSH_SCENARIO_TOKEN_INVALID` for Admin sessions or unverified identities, `409 DSH_PLATFORM_USER_DISABLED` / `409 DSH_PLATFORM_USER_ROUTE_DISABLED` for disabled states, an internal non-serialized `verifiedPlatformUserId` on the actor resolution, migration 022 widening the `source` CHECK to `SELF_REGISTERED` without a column or backfill change, the Console source label and an `unclassified` roster filter (`GET /admin/api/platform-users?unclassified=true`). No `auth` DTO change, no GET-path write, no automatic business-unit assignment, no route/profile re-enablement, and no MCP account routing, Tool, Provider, DML governance or Audit semantic change. |

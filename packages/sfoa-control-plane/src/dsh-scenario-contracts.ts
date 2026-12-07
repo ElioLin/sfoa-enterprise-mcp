@@ -3,6 +3,8 @@ import {
   DSH_SCENARIO_SCOPE_MODES,
   type DshScenarioAttachmentMeta,
   type DshStandardScenarioRecord,
+  type PlatformUserRecord,
+  type PlatformUserSource,
 } from './contracts.js';
 
 /**
@@ -95,6 +97,44 @@ export const dshBusinessUnitApiSchema = z.string().trim()
   .regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/u);
 
 export const dshPlatformUserIdSchema = z.string().trim().min(1).max(128);
+
+/**
+ * Self-registration body (DSH-02.2).
+ *
+ * Only the display name may come from the client. The platform user id is *never* read from the
+ * body or the query: it comes from the credential the request was authenticated with, so this
+ * schema is not `strict` — an unknown key is stripped rather than rejected, which is what makes a
+ * body carrying `platformUserId` a harmless no-op instead of a second identity channel.
+ *
+ * The value itself is not trimmed or min-length-checked here: a blank name is a legitimate input
+ * that means "I have nothing to contribute", and it degrades to the platform user id in
+ * `normalizeDshSelfRegisteredUserName`.
+ */
+export const DSH_SELF_REGISTERED_NAME_MAX_LENGTH = 128;
+
+export const dshPlatformUserRegisterSchema = z.object({
+  userName: z.string().max(DSH_SELF_REGISTERED_NAME_MAX_LENGTH).optional(),
+});
+
+/**
+ * The name a self-registered profile is stored with.
+ *
+ * Runs on an authenticated caller's own input, so it is a sanitizer rather than a validator: drop
+ * C0/C1 control characters (they have no business in a display name and would break a log line),
+ * fold any run of whitespace into one space, trim, fall back to the platform user id when nothing
+ * is left, and finally bound the length to the column.
+ */
+export function normalizeDshSelfRegisteredUserName(
+  userName: string | undefined,
+  platformUserId: string,
+): string {
+  const cleaned = (userName ?? '')
+    .replace(/[\u0000-\u001F\u007F-\u009F]/gu, '')
+    .replace(/\s+/gu, ' ')
+    .trim();
+  const value = cleaned === '' ? platformUserId : cleaned;
+  return value.slice(0, DSH_SELF_REGISTERED_NAME_MAX_LENGTH);
+}
 
 export const dshScenarioScopeSchema = z.object({
   scopeMode: z.enum(DSH_SCENARIO_SCOPE_MODES),
@@ -238,3 +278,39 @@ export type DshDeletedScenarioResponse = Readonly<{
   revision: number;
   deletedScenarioIds: readonly string[];
 }>;
+
+/**
+ * The decision `ensureSelfRegisteredPlatformUser` reached (DSH-02.2).
+ *
+ * `CREATED` and `EXISTING` carry the row so the caller can answer with it; `AUTHENTICATED_BY_ROUTE`
+ * is the state where the caller is already a legitimate user through an identity route and simply
+ * has no roster profile — creating one would be a claim the request cannot support (it knows the
+ * CRM account but not the person's business unit), so nothing is written. The two `*_DISABLED`
+ * kinds are refusals: an operator disabled this identity on purpose and a first visit must not undo
+ * that.
+ */
+export type DshSelfRegistrationOutcome =
+  | { kind: 'CREATED'; record: PlatformUserRecord }
+  | { kind: 'EXISTING'; record: PlatformUserRecord }
+  | { kind: 'AUTHENTICATED_BY_ROUTE' }
+  | { kind: 'ROUTE_DISABLED' }
+  | { kind: 'PROFILE_DISABLED' };
+
+/**
+ * The self-registration response.
+ *
+ * Exactly five profile fields are exposed — no `id`, `remark` or `rowVersion`. The caller is the
+ * person the row describes, and none of those internal columns is theirs to read or round-trip.
+ */
+export type DshPlatformUserRegisterResponse = Readonly<{
+  created: boolean;
+  authenticated: boolean;
+  platformUser: Readonly<{
+    platformUserId: string;
+    userName: string;
+    businessUnitApi: string | null;
+    enabled: boolean;
+    source: PlatformUserSource;
+  }> | null;
+}>;
+

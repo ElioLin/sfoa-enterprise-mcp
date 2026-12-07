@@ -654,6 +654,7 @@ async function dispatchAuthenticated(
       const page = await options.adminService.listPlatformUsers({
         ...(query.keyword ? { keyword: query.keyword } : {}),
         ...(query.businessUnitApi ? { businessUnitApi: query.businessUnitApi } : {}),
+        ...(query.unclassified ? { unclassified: true } : {}),
         includeDisabled: query.includeDisabled,
         limit: query.limit ?? 25,
         offset: query.offset ?? 0,

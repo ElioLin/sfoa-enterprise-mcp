@@ -1118,6 +1118,10 @@ export class MySqlPlatformUserRepository implements PlatformUserRepository {
       rowsQuery = rowsQuery.where('business_unit_api', '=', options.businessUnitApi);
       countQuery = countQuery.where('business_unit_api', '=', options.businessUnitApi);
     }
+    if (options.unclassified === true) {
+      rowsQuery = rowsQuery.where('business_unit_api', 'is', null);
+      countQuery = countQuery.where('business_unit_api', 'is', null);
+    }
     const [rows, count] = await Promise.all([
       rowsQuery.orderBy('platform_user_id').limit(options.limit).offset(options.offset).execute(),
       countQuery.executeTakeFirstOrThrow(),

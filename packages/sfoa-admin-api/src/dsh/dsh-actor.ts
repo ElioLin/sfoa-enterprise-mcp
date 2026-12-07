@@ -46,6 +46,21 @@ export type DshActorResolution = Readonly<{
   session: AdminSession | null;
   account: AdminAccount | null;
   /**
+   * The platform user id a *credential or header actually proved*, or `null`.
+   *
+   * Deliberately not part of `auth`: `auth` answers "what may this caller do, and does the plugin
+   * know who it is", while this field answers a narrower internal question — "may this caller
+   * create a roster row for itself". Keeping it out of `auth` means it cannot be serialized into a
+   * response by accident, and a caller that is authenticated only through an Admin session or not
+   * at all can never register anybody.
+   *
+   * It is `null` for an Admin session (an operator is not a platform user), for an anonymous
+   * request, and for a credential that was presented but rejected — an inactive USER_BOUND
+   * credential, a credential whose identity route is gone, a token the identity service refused, or
+   * an unverified platform-identity header.
+   */
+  verifiedPlatformUserId: string | null;
+  /**
    * Safe diagnostic for a credential that was present but not accepted. Never contains the token
    * itself; surfaced only in server logs.
    */
@@ -123,6 +138,7 @@ export async function resolveDshScenarioActor(
     source: 'NONE' as const,
     session: null,
     account: null,
+    verifiedPlatformUserId: null,
     tokenError,
   });
 }
@@ -162,6 +178,9 @@ async function finalize(
       source,
       session,
       account,
+      // An Admin session is an operator, not a platform user: it may manage scenarios but it is
+      // never the person a self-registered roster row would describe.
+      verifiedPlatformUserId: null,
       tokenError,
     });
   }
@@ -193,6 +212,10 @@ async function finalize(
     source: authenticated ? source : 'NONE',
     session: null,
     account: null,
+    // Present even when `authenticated` is false: the credential itself was accepted, and that is
+    // the only thing self-registration is allowed to rely on. Whether the roster or the route
+    // currently grants access is a different question, answered in the service.
+    verifiedPlatformUserId: platformUserId,
     tokenError,
   });
 }
